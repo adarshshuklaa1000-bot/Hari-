@@ -13,13 +13,13 @@ service cloud.firestore {
     function isSafeUrlOrEmpty(val, maxLen) {
       return val is string && val.size() <= maxLen && (
         val == '' ||
-        val.matches('^(/[a-zA-Z0-9_.-][a-zA-Z0-9_./-]*(\\?[a-zA-Z0-9_.=&%-]+)?|[hH][tT][tT][pP][sS]?://[a-zA-Z0-9._-]+(:[0-9]+)?([/?#]\\S*)?)$')
+        val.matches('^(/([^/\\s]\\S*)?|https?://\\S+)$')
       );
     }
 
     function isSafeHttpUrl(val, maxLen) {
       return val is string && val.size() >= 8 && val.size() <= maxLen &&
-        val.matches('^[hH][tT][tT][pP][sS]?://[a-zA-Z0-9._-]+(:[0-9]+)?([/?#]\\S*)?$');
+        val.matches('^https?://\\S+$');
     }
 
     function incoming() {
@@ -49,7 +49,8 @@ service cloud.firestore {
     }
 
     function isValidSiteSetting(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
         'brandName',
         'poweredByText',
         'logoUrl',
@@ -59,7 +60,7 @@ service cloud.firestore {
         'updatedAt',
         'updatedBy'
       ]) &&
-      data.keys().hasOnly([
+      k.hasOnly([
         'brandName',
         'poweredByText',
         'logoUrl',
@@ -104,76 +105,47 @@ service cloud.firestore {
         'ownerRole',
         'ownerBio',
         'ownerPhotoUrl',
+        'adsenseEnabled',
+        'adsenseClientId',
+        'adsAutoAdsEnabled',
+        'adsTestMode',
+        'adsHideDuringMock',
+        'adsHideInAdmin',
+        'adsTxtContent',
+        'adsPlacements',
         'updatedAt',
         'updatedBy'
       ]) &&
       data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 60 &&
       data.poweredByText is string && data.poweredByText.size() >= 1 && data.poweredByText.size() <= 80 &&
-      data.logoUrl is string && data.logoUrl.size() >= 1 && isSafeUrlOrEmpty(data.logoUrl, 500) &&
-      (!('loadingLogoUrl' in data) || isSafeUrlOrEmpty(data.loadingLogoUrl, 500)) &&
-      (!('loadingAnimation' in data) || data.loadingAnimation in ['orbit', 'pulse', 'flip3d', 'float', 'radar', 'none']) &&
-      (!('loadingDurationSeconds' in data) || (data.loadingDurationSeconds is number && data.loadingDurationSeconds >= 1 && data.loadingDurationSeconds <= 15)) &&
-      (!('activationPhotoUrl' in data) || isSafeUrlOrEmpty(data.activationPhotoUrl, 500)) &&
-      (!('themeMode' in data) || data.themeMode in ['obsidian', 'white', 'black', 'red_white']) &&
-      (!('textAccent' in data) || data.textAccent in ['default', 'orange', 'red', 'white']) &&
-      (!('fontFamily' in data) || data.fontFamily in ['modern', 'editorial', 'condensed', 'clean', 'mono']) &&
-      (!('forceGlobalTheme' in data) || data.forceGlobalTheme is bool) &&
-      (!('homeBannerUrl' in data) || isSafeUrlOrEmpty(data.homeBannerUrl, 500)) &&
-      (!('homeBannerTitle' in data) || (data.homeBannerTitle is string && data.homeBannerTitle.size() <= 140)) &&
-      (!('homeBanners' in data) || (
-        data.homeBanners is list &&
-        data.homeBanners.size() <= 7 &&
-        (data.homeBanners.size() == 0 || (
-          data.homeBanners[0] is map &&
-          'imageUrl' in data.homeBanners[0] &&
-          isSafeUrlOrEmpty(data.homeBanners[0].imageUrl, 500)
-        ))
-      )) &&
+      data.logoUrl.size() >= 1 && isSafeUrlOrEmpty(data.logoUrl, 500) &&
       data.websiteOpen is bool &&
-      (!('maintenanceTitle' in data) || (data.maintenanceTitle is string && data.maintenanceTitle.size() <= 120)) &&
-      (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 500)) &&
       data.announcementEnabled is bool &&
-      (!('announcementTitle' in data) || (data.announcementTitle is string && data.announcementTitle.size() <= 120)) &&
-      (!('announcementBody' in data) || (data.announcementBody is string && data.announcementBody.size() <= 600)) &&
-      (!('announcementImageUrl' in data) || isSafeUrlOrEmpty(data.announcementImageUrl, 500)) &&
-      (!('announcementBlink' in data) || data.announcementBlink is bool) &&
-      (!('announcementStyle' in data) || data.announcementStyle in ['cyan', 'urgent', 'gold']) &&
-      (!('announcementPublishedAt' in data) || (data.announcementPublishedAt is string && data.announcementPublishedAt.size() <= 60)) &&
-      (!('liveBannerEnabled' in data) || data.liveBannerEnabled is bool) &&
-      (!('liveBannerText' in data) || (data.liveBannerText is string && data.liveBannerText.size() <= 240)) &&
-      (!('liveBannerStyle' in data) || data.liveBannerStyle in ['info', 'urgent', 'gold']) &&
-      (!('liveBannerUpdatedAt' in data) || (data.liveBannerUpdatedAt is string && data.liveBannerUpdatedAt.size() <= 60)) &&
-      (!('hiddenBookIds' in data) || (
-        data.hiddenBookIds is list &&
-        data.hiddenBookIds.size() <= 200 &&
-        (data.hiddenBookIds.size() == 0 || (data.hiddenBookIds[0] is string && data.hiddenBookIds[0].size() <= 128))
-      )) &&
       data.telegramEnabled is bool &&
-      (!('telegramGateEnabled' in data) || data.telegramGateEnabled is bool) &&
-      (!('telegramGateSeconds' in data) || (data.telegramGateSeconds is number && data.telegramGateSeconds >= 1 && data.telegramGateSeconds <= 30)) &&
-      (!('telegramChannelName' in data) || (data.telegramChannelName is string && data.telegramChannelName.size() <= 80)) &&
-      (!('telegramUrl' in data) || isSafeUrlOrEmpty(data.telegramUrl, 300)) &&
-      (!('socialGateMode' in data) || data.socialGateMode in ['all_sequence', 'any_one']) &&
-      (!('socialGateChannels' in data) || (
-        data.socialGateChannels is list &&
-        data.socialGateChannels.size() <= 10 &&
-        (data.socialGateChannels.size() == 0 || (
-          data.socialGateChannels[0] is map &&
-          'url' in data.socialGateChannels[0] &&
-          isSafeUrlOrEmpty(data.socialGateChannels[0].url, 300)
-        ))
-      )) &&
-      (!('socialSectionEnabled' in data) || data.socialSectionEnabled is bool) &&
-      (!('instagramUrl' in data) || isSafeUrlOrEmpty(data.instagramUrl, 300)) &&
-      (!('youtubeUrl' in data) || isSafeUrlOrEmpty(data.youtubeUrl, 300)) &&
-      (!('whatsappUrl' in data) || isSafeUrlOrEmpty(data.whatsappUrl, 300)) &&
-      (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 80)) &&
-      (!('ownerRole' in data) || (data.ownerRole is string && data.ownerRole.size() <= 80)) &&
-      (!('ownerBio' in data) || (data.ownerBio is string && data.ownerBio.size() <= 240)) &&
-      (!('ownerPhotoUrl' in data) || isSafeUrlOrEmpty(data.ownerPhotoUrl, 500)) &&
       data.updatedAt is timestamp &&
-      data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
-      data.updatedBy == request.auth.uid;
+      data.updatedBy == request.auth.uid &&
+      isSafeUrlOrEmpty(data.get('loadingLogoUrl', ''), 500) &&
+      isSafeUrlOrEmpty(data.get('activationPhotoUrl', ''), 500) &&
+      isSafeUrlOrEmpty(data.get('homeBannerUrl', ''), 500) &&
+      isSafeUrlOrEmpty(data.get('announcementImageUrl', ''), 500) &&
+      isSafeUrlOrEmpty(data.get('telegramUrl', ''), 300) &&
+      isSafeUrlOrEmpty(data.get('instagramUrl', ''), 300) &&
+      isSafeUrlOrEmpty(data.get('youtubeUrl', ''), 300) &&
+      isSafeUrlOrEmpty(data.get('whatsappUrl', ''), 300) &&
+      isSafeUrlOrEmpty(data.get('ownerPhotoUrl', ''), 500) &&
+      data.get('loadingAnimation', 'orbit') in ['orbit', 'pulse', 'flip3d', 'float', 'radar', 'none'] &&
+      data.get('themeMode', 'obsidian') in ['obsidian', 'white', 'black', 'red_white'] &&
+      data.get('textAccent', 'default') in ['default', 'orange', 'red', 'white'] &&
+      data.get('fontFamily', 'modern') in ['modern', 'editorial', 'condensed', 'clean', 'mono'] &&
+      data.get('announcementStyle', 'cyan') in ['cyan', 'urgent', 'gold'] &&
+      data.get('liveBannerStyle', 'info') in ['info', 'urgent', 'gold'] &&
+      data.get('socialGateMode', 'all_sequence') in ['all_sequence', 'any_one'] &&
+      data.get('homeBanners', []) is list && data.get('homeBanners', []).size() <= 7 &&
+      data.get('hiddenBookIds', []) is list && data.get('hiddenBookIds', []).size() <= 200 &&
+      data.get('socialGateChannels', []) is list && data.get('socialGateChannels', []).size() <= 10 &&
+      data.get('adsPlacements', []) is list && data.get('adsPlacements', []).size() <= 8 &&
+      data.get('adsenseClientId', '').matches('^(ca-pub-[0-9]{10,22})?$') &&
+      data.get('adsTxtContent', '') is string && data.get('adsTxtContent', '').size() <= 2000;
     }
 
     function isValidAroLinksLink(data) {
@@ -439,6 +411,109 @@ service cloud.firestore {
       data.publishedBy == request.auth.uid;
     }
 
+    function isValidVoiceSettings(data) {
+      let k = data.keys();
+      return k.hasAll(['loadingVoice', 'keyVerifyVoice', 'updatedAt', 'updatedBy']) &&
+      k.hasOnly(['loadingVoice', 'keyVerifyVoice', 'updatedAt', 'updatedBy']) &&
+      data.loadingVoice is map &&
+      data.keyVerifyVoice is map &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+      data.updatedBy == request.auth.uid;
+    }
+
+    function isValidPortalAnnouncement(data, annId) {
+      let k = data.keys();
+      return k.hasAll(['id', 'title', 'priority', 'active', 'updatedAt', 'updatedBy']) &&
+      k.hasOnly([
+        'id', 'title', 'message', 'priority', 'blinkFast', 'autoPopup',
+        'dismissible', 'closeDelaySeconds', 'imageUrl', 'audioUrl',
+        'audioMimeType', 'audioDurationSec', 'audioFileName', 'autoPlayAudio',
+        'ctaLabel', 'ctaUrl', 'active', 'pinned', 'expiresAt',
+        'likesCount', 'viewsCount', 'audioPlaysCount',
+        'createdAt', 'publishedAt', 'updatedAt', 'updatedBy'
+      ]) &&
+      isValidId(data.id) && data.id == annId &&
+      data.title is string && data.title.size() <= 140 &&
+      data.get('message', '') is string && data.get('message', '').size() <= 2000 &&
+      data.priority in ['urgent', 'warning', 'info', 'success'] &&
+      data.active is bool &&
+      isSafeUrlOrEmpty(data.get('imageUrl', ''), 500) &&
+      isSafeUrlOrEmpty(data.get('audioUrl', ''), 500) &&
+      isSafeUrlOrEmpty(data.get('ctaUrl', ''), 500) &&
+      data.get('ctaLabel', '') is string && data.get('ctaLabel', '').size() <= 60 &&
+      data.get('audioFileName', '') is string && data.get('audioFileName', '').size() <= 120 &&
+      data.get('audioMimeType', '') is string && data.get('audioMimeType', '').size() <= 60 &&
+      data.get('expiresAt', '') is string && data.get('expiresAt', '').size() <= 60 &&
+      data.get('createdAt', '') is string && data.get('createdAt', '').size() <= 60 &&
+      data.get('publishedAt', '') is string && data.get('publishedAt', '').size() <= 60 &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+      data.updatedBy == request.auth.uid;
+    }
+
+    function isValidPublicAudio(data, audioId) {
+      let k = data.keys();
+      return k.hasAll(['audioId', 'ext', 'mimeType', 'totalChunks', 'sizeBytes', 'updatedAt', 'updatedBy']) &&
+      k.hasOnly(['audioId', 'ext', 'mimeType', 'totalChunks', 'sizeBytes', 'updatedAt', 'updatedBy']) &&
+      isValidId(data.audioId) && data.audioId == audioId &&
+      data.ext in ['mp3', 'wav', 'ogg', 'webm', 'm4a'] &&
+      data.mimeType in ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4'] &&
+      data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 20 &&
+      data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 8400000 &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+      data.updatedBy == request.auth.uid;
+    }
+
+    function isValidPublicAudioChunk(data) {
+      let k = data.keys();
+      return k.hasAll(['index', 'dataBase64', 'updatedAt', 'updatedBy']) &&
+      k.hasOnly(['index', 'dataBase64', 'updatedAt', 'updatedBy']) &&
+      data.index is int && data.index >= 0 && data.index < 20 &&
+      data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 660000 &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+      data.updatedBy == request.auth.uid;
+    }
+
+    function isValidLeaderboardProfile(data, playerId) {
+      let k = data.keys();
+      return k.hasAll([
+        'playerId', 'playerTag', 'displayName', 'isPublic',
+        'totalMocks', 'totalQuestions', 'totalScore', 'totalUsageSeconds',
+        'rankScore', 'updatedAt', 'updatedBy'
+      ]) &&
+      k.hasOnly([
+        'playerId', 'playerTag', 'displayName', 'avatarColor', 'isPublic',
+        'totalMocks', 'totalQuestions', 'totalCorrect', 'totalWrong',
+        'totalScore', 'bestScore', 'avgAccuracy', 'totalUsageSeconds',
+        'currentStreak', 'longestStreak', 'activeDays', 'rankScore',
+        'lastActiveAt', 'updatedAt', 'updatedBy'
+      ]) &&
+      isValidId(data.playerId) && data.playerId == playerId &&
+      data.playerTag is string && data.playerTag.size() >= 1 && data.playerTag.size() <= 32 &&
+      data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 40 &&
+      data.get('avatarColor', '') is string && data.get('avatarColor', '').size() <= 24 &&
+      data.isPublic is bool &&
+      data.totalMocks is int && data.totalMocks >= 0 && data.totalMocks <= 100000 &&
+      data.totalQuestions is int && data.totalQuestions >= 0 && data.totalQuestions <= 5000000 &&
+      data.get('totalCorrect', 0) is int && data.get('totalCorrect', 0) >= 0 && data.get('totalCorrect', 0) <= 5000000 &&
+      data.get('totalWrong', 0) is int && data.get('totalWrong', 0) >= 0 && data.get('totalWrong', 0) <= 5000000 &&
+      data.totalScore is number && data.totalScore >= -1000000 && data.totalScore <= 10000000 &&
+      data.get('bestScore', 0) is number && data.get('bestScore', 0) >= -10000 && data.get('bestScore', 0) <= 100000 &&
+      data.get('avgAccuracy', 0) is int && data.get('avgAccuracy', 0) >= 0 && data.get('avgAccuracy', 0) <= 100 &&
+      data.totalUsageSeconds is int && data.totalUsageSeconds >= 0 && data.totalUsageSeconds <= 100000000 &&
+      data.get('currentStreak', 0) is int && data.get('currentStreak', 0) >= 0 && data.get('currentStreak', 0) <= 10000 &&
+      data.get('longestStreak', 0) is int && data.get('longestStreak', 0) >= 0 && data.get('longestStreak', 0) <= 10000 &&
+      data.get('activeDays', 0) is int && data.get('activeDays', 0) >= 0 && data.get('activeDays', 0) <= 10000 &&
+      data.rankScore is int && data.rankScore >= 0 && data.rankScore <= 100000000 &&
+      data.get('lastActiveAt', '') is string && data.get('lastActiveAt', '').size() <= 60 &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+      data.updatedBy == request.auth.uid;
+    }
+
     // Connection test document (read-only single doc)
     match /test/connection {
       allow get: if true;
@@ -550,6 +625,50 @@ service cloud.firestore {
       allow create: if isValidId(broadcastId) && broadcastId == 'latest' && isAdmin() && isValidPortalBroadcast(incoming()) && incoming().publishedAt == request.time;
       allow update: if isValidId(broadcastId) && broadcastId == 'latest' && isAdmin() && isValidPortalBroadcast(incoming()) && incoming().publishedAt == request.time;
       allow delete: if false;
+    }
+
+    // Hidden background voice settings: public get of main, admin-only writes
+    match /voiceSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'main';
+      allow list: if isAdmin();
+      allow create: if isValidId(settingId) && settingId == 'main' && isAdmin() && isValidVoiceSettings(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && settingId == 'main' && isAdmin() && isValidVoiceSettings(incoming()) && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Advanced announcements: active docs publicly readable, admin-only writes
+    match /portalAnnouncements/{announcementId} {
+      allow get: if isValidId(announcementId) && (existing().active == true || isAdmin());
+      allow list: if resource.data.active == true || isAdmin();
+      allow create: if isValidId(announcementId) && isAdmin() && isValidPortalAnnouncement(incoming(), announcementId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(announcementId) && isAdmin() && isValidPortalAnnouncement(incoming(), announcementId) && incoming().updatedAt == request.time;
+      allow delete: if isValidId(announcementId) && isAdmin();
+    }
+
+    // Chunked persistent voice audio files: direct ID read for /api/audio proxy, admin-only writes
+    match /publicAudio/{audioId} {
+      allow get: if isValidId(audioId);
+      allow list: if false;
+      allow create: if isValidId(audioId) && isAdmin() && isValidPublicAudio(incoming(), audioId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(audioId) && isAdmin() && isValidPublicAudio(incoming(), audioId) && incoming().updatedAt == request.time;
+      allow delete: if isValidId(audioId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(audioId) && isValidId(chunkId);
+        allow list: if false;
+        allow create: if isValidId(audioId) && isValidId(chunkId) && isAdmin() && isValidPublicAudioChunk(incoming()) && incoming().updatedAt == request.time && existsAfter(/databases/$(database)/documents/publicAudio/$(audioId));
+        allow update: if isValidId(audioId) && isValidId(chunkId) && isAdmin() && isValidPublicAudioChunk(incoming()) && incoming().updatedAt == request.time && exists(/databases/$(database)/documents/publicAudio/$(audioId));
+        allow delete: if isValidId(audioId) && isValidId(chunkId) && isAdmin();
+      }
+    }
+
+    // Public non-PII student leaderboard profiles: public read when isPublic == true, admin-only writes
+    match /leaderboardProfiles/{playerId} {
+      allow get: if isValidId(playerId) && (existing().isPublic == true || isAdmin());
+      allow list: if resource.data.isPublic == true || isAdmin();
+      allow create: if isValidId(playerId) && isAdmin() && isValidLeaderboardProfile(incoming(), playerId) && incoming().updatedAt == request.time;
+      allow update: if isValidId(playerId) && isAdmin() && isValidLeaderboardProfile(incoming(), playerId) && incoming().updatedAt == request.time;
+      allow delete: if isValidId(playerId) && isAdmin();
     }
   }
 }

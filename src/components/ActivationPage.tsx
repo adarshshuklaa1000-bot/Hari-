@@ -31,6 +31,8 @@ interface ActivationPageProps {
   siteSettings: SiteSettings;
   keySettings: KeySettings;
   deviceStatus?: DeviceActivationInfo;
+  arolinksConfigured?: boolean | null;
+  onRefreshConfig?: () => Promise<unknown> | void;
   onActivated: () => Promise<void> | void;
   onOpenAnnouncement: () => void;
 }
@@ -54,6 +56,8 @@ export function ActivationPage({
   siteSettings,
   keySettings,
   deviceStatus,
+  arolinksConfigured,
+  onRefreshConfig,
   onActivated,
   onOpenAnnouncement,
 }: ActivationPageProps) {
@@ -100,7 +104,9 @@ export function ActivationPage({
 
   const checkLiveDeviceUnlock = useCallback(async () => {
     try {
+      const appCheckHeaders = await getAppCheckHeaders();
       const res = await fetch(`/api/keys/status?deviceId=${encodeURIComponent(deviceId)}`, {
+        headers: appCheckHeaders,
         cache: 'no-store',
       });
       if (!res.ok) return;
@@ -163,6 +169,15 @@ export function ActivationPage({
     }, 4000);
     return () => window.clearInterval(timer);
   }, [checkLiveDeviceUnlock, deviceStatus?.blocked]);
+
+  // If the server just restarted and AroLinks credentials are still syncing, refresh config every 10s automatically
+  useEffect(() => {
+    if (arolinksConfigured !== false || !onRefreshConfig || deviceStatus?.blocked) return;
+    const timer = window.setInterval(() => {
+      void onRefreshConfig();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [arolinksConfigured, deviceStatus?.blocked, onRefreshConfig]);
 
   async function handleCopyDeviceId() {
     try {
@@ -434,6 +449,20 @@ export function ActivationPage({
                 </div>
               )}
 
+              {keySettings.keyGenerationEnabled &&
+                keySettings.arolinksEnabled &&
+                arolinksConfigured === false && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-200">
+                    <RefreshCw className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5 animate-spin" />
+                    <div>
+                      <p className="font-bold text-[10px] uppercase tracking-wider">Key Server Syncing</p>
+                      <p className="mt-0.5 leading-snug opacity-90">
+                        Key generator is refreshing after a server restart. Retrying automatically — you can also paste an existing key below or send your Device ID to Admin.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
               {/* Compact GENERATE KEY Button */}
               <button
                 type="button"
@@ -446,7 +475,9 @@ export function ActivationPage({
                   ? 'CREATING SESSION...'
                   : !keySettings.keyGenerationEnabled || !keySettings.arolinksEnabled
                     ? 'KEY GENERATION PAUSED'
-                    : 'GENERATE KEY'}
+                    : arolinksConfigured === false
+                      ? 'RETRY GENERATE KEY'
+                      : 'GENERATE KEY'}
               </button>
 
               {/* Active Session Steps */}

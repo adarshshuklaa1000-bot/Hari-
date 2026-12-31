@@ -120,9 +120,11 @@ export function TelegramGateModal({
 
   const visitedIdRef = useRef<string | null>(null);
   const hiddenSinceRef = useRef<number | null>(null);
+  const [canManualConfirmWait, setCanManualConfirmWait] = useState(false);
 
   const beginCountdownFor = (channelId: string) => {
     setWaitingReturnId(null);
+    setCanManualConfirmWait(false);
     setGateNotice(null);
     setActiveCountingId((prev) => {
       if (prev === channelId) return prev;
@@ -130,6 +132,17 @@ export function TelegramGateModal({
       return channelId;
     });
   };
+
+  useEffect(() => {
+    if (previewMode || !waitingReturnId) {
+      setCanManualConfirmWait(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setCanManualConfirmWait(true);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [waitingReturnId, previewMode]);
 
   useEffect(() => {
     if (previewMode) return;
@@ -144,14 +157,19 @@ export function TelegramGateModal({
       const targetId = visitedIdRef.current;
       const leftAt = hiddenSinceRef.current;
       if (!targetId || leftAt === null) return;
-      hiddenSinceRef.current = null;
       const awayMs = Date.now() - leftAt;
-      if (awayMs >= 3000) {
+      if (awayMs < 350) {
+        // Ignore immediate focus bounce right when opening a new tab
+        return;
+      }
+      if (awayMs >= 2000) {
+        hiddenSinceRef.current = null;
         beginCountdownFor(targetId);
       } else {
+        hiddenSinceRef.current = null;
         visitedIdRef.current = null;
         setWaitingReturnId(null);
-        setGateNotice('Please open the link, join/follow for at least 3 seconds, and then return here.');
+        setGateNotice('Please open the link, join/follow for at least 2 seconds, and then return here.');
       }
     };
 
@@ -337,25 +355,37 @@ export function TelegramGateModal({
                   <div className="flex items-center gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-semibold text-amber-900">
                     <Clock className="h-3.5 w-3.5 shrink-0" />
                     <span>
-                      Join on the opened page &amp; stay at least 3s before returning — {totalSeconds}s verification starts automatically on return.
+                      Join on the opened page &amp; return — {totalSeconds}s verification starts automatically (or tap verify below once joined).
                     </span>
                   </div>
-                  {safeHref(ch.url) && (
-                    <a
-                      href={safeHref(ch.url)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => {
-                        visitedIdRef.current = ch.id;
-                        hiddenSinceRef.current = null;
-                        setGateNotice(null);
-                      }}
-                      className={`w-full inline-flex items-center justify-center gap-2 rounded-full py-2.5 px-4 text-xs font-extrabold ${visual.btnClass}`}
-                    >
-                      <span>Re-open {ch.title}</span>
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
-                  )}
+                  <div className="flex flex-wrap gap-2">
+                    {safeHref(ch.url) && (
+                      <a
+                        href={safeHref(ch.url)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => {
+                          visitedIdRef.current = ch.id;
+                          hiddenSinceRef.current = Date.now();
+                          setGateNotice(null);
+                        }}
+                        className={`flex-1 inline-flex items-center justify-center gap-2 rounded-full py-2.5 px-4 text-xs font-extrabold ${visual.btnClass}`}
+                      >
+                        <span>Re-open {ch.title}</span>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                    {canManualConfirmWait && (
+                      <button
+                        type="button"
+                        onClick={() => beginCountdownFor(ch.id)}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 px-4 text-xs font-extrabold"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Joined · Verify</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : isLockedInSeq ? (
                 <button
@@ -377,7 +407,7 @@ export function TelegramGateModal({
                       return;
                     }
                     visitedIdRef.current = ch.id;
-                    hiddenSinceRef.current = null;
+                    hiddenSinceRef.current = Date.now();
                     setGateNotice(null);
                     setWaitingReturnId(ch.id);
                   }}

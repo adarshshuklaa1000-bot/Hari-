@@ -1,6 +1,8 @@
 const DEVICE_STORAGE_KEY = 'rkx_device_id_v1';
 const SESSION_STORAGE_KEY = 'rkx_active_session_id_v1';
 
+let ephemeralFallbackDeviceId = '';
+
 export function getOrCreateDeviceId(): string {
   try {
     const existing = window.localStorage.getItem(DEVICE_STORAGE_KEY);
@@ -14,7 +16,13 @@ export function getOrCreateDeviceId(): string {
     window.localStorage.setItem(DEVICE_STORAGE_KEY, fresh);
     return fresh;
   } catch {
-    return 'RKX-DEV-FALLBACK-01';
+    if (!ephemeralFallbackDeviceId) {
+      const bytes = new Uint8Array(8);
+      window.crypto.getRandomValues(bytes);
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+      ephemeralFallbackDeviceId = `RKX-TMP-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
+    }
+    return ephemeralFallbackDeviceId;
   }
 }
 

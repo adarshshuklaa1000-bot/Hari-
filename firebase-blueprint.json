@@ -76,6 +76,14 @@
         "ownerRole": { "type": "string", "maxLength": 80 },
         "ownerBio": { "type": "string", "maxLength": 240 },
         "ownerPhotoUrl": { "type": "string", "maxLength": 500 },
+        "adsenseEnabled": { "type": "boolean" },
+        "adsenseClientId": { "type": "string", "maxLength": 40, "pattern": "^(ca-pub-[0-9]{10,22})?$" },
+        "adsAutoAdsEnabled": { "type": "boolean" },
+        "adsTestMode": { "type": "boolean" },
+        "adsHideDuringMock": { "type": "boolean" },
+        "adsHideInAdmin": { "type": "boolean" },
+        "adsTxtContent": { "type": "string", "maxLength": 2000 },
+        "adsPlacements": { "type": "array", "description": "Up to 8 Google AdSense placement slots managed from Admin Panel" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
       },
@@ -258,6 +266,154 @@
         "publishedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
       },
       "required": ["message", "style", "active", "publishedAt", "publishedBy"]
+    },
+    "VoiceSettings": {
+      "title": "VoiceSettings",
+      "description": "Hidden background voice configuration for Loading Screen and Key Verification screens",
+      "type": "object",
+      "properties": {
+        "loadingVoice": { "type": "object", "description": "Loading screen hidden voice slot config" },
+        "keyVerifyVoice": { "type": "object", "description": "Key verification hidden voice slot config" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["loadingVoice", "keyVerifyVoice", "updatedAt", "updatedBy"]
+    },
+    "PortalAnnouncement": {
+      "title": "PortalAnnouncement",
+      "description": "Advanced announcement with priority, blinking center popup, optional hidden voice audio URL, and engagement counts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "priority": { "type": "string", "enum": ["urgent", "warning", "info", "success"] },
+        "blinkFast": { "type": "boolean" },
+        "autoPopup": { "type": "boolean" },
+        "dismissible": { "type": "boolean" },
+        "closeDelaySeconds": { "type": "integer" },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "audioUrl": { "type": "string", "maxLength": 500 },
+        "audioMimeType": { "type": "string", "maxLength": 60 },
+        "audioDurationSec": { "type": "integer" },
+        "audioFileName": { "type": "string", "maxLength": 120 },
+        "autoPlayAudio": { "type": "boolean" },
+        "ctaLabel": { "type": "string", "maxLength": 60 },
+        "ctaUrl": { "type": "string", "maxLength": 500 },
+        "active": { "type": "boolean" },
+        "pinned": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 60 },
+        "likesCount": { "type": "integer" },
+        "viewsCount": { "type": "integer" },
+        "audioPlaysCount": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "publishedAt": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "title", "priority", "active", "updatedAt", "updatedBy"]
+    },
+    "PublicAudio": {
+      "title": "PublicAudio",
+      "description": "Metadata for chunked voice audio files stored in Cloud Firestore",
+      "type": "object",
+      "properties": {
+        "audioId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ext": { "type": "string", "enum": ["mp3", "wav", "ogg", "webm", "m4a"] },
+        "mimeType": { "type": "string", "enum": ["audio/mpeg", "audio/wav", "audio/ogg", "audio/webm", "audio/mp4"] },
+        "totalChunks": { "type": "integer" },
+        "sizeBytes": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["audioId", "ext", "mimeType", "totalChunks", "sizeBytes", "updatedAt", "updatedBy"]
+    },
+    "PublicAudioChunk": {
+      "title": "PublicAudioChunk",
+      "description": "Single base64 chunk (<= 650 KB) of a PublicAudio file",
+      "type": "object",
+      "properties": {
+        "index": { "type": "integer" },
+        "dataBase64": { "type": "string", "minLength": 1, "maxLength": 660000 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["index", "dataBase64", "updatedAt", "updatedBy"]
+    },
+    "LeaderboardProfile": {
+      "title": "LeaderboardProfile",
+      "description": "Public non-PII student leaderboard ranking and platform usage statistics keyed by opaque hashed playerId",
+      "type": "object",
+      "properties": {
+        "playerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playerTag": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarColor": { "type": "string", "maxLength": 24 },
+        "isPublic": { "type": "boolean" },
+        "totalMocks": { "type": "integer" },
+        "totalQuestions": { "type": "integer" },
+        "totalCorrect": { "type": "integer" },
+        "totalWrong": { "type": "integer" },
+        "totalScore": { "type": "number" },
+        "bestScore": { "type": "number" },
+        "avgAccuracy": { "type": "integer" },
+        "totalUsageSeconds": { "type": "integer" },
+        "currentStreak": { "type": "integer" },
+        "longestStreak": { "type": "integer" },
+        "activeDays": { "type": "integer" },
+        "rankScore": { "type": "integer" },
+        "lastActiveAt": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["playerId", "playerTag", "displayName", "isPublic", "totalMocks", "totalQuestions", "totalScore", "totalUsageSeconds", "rankScore", "updatedAt", "updatedBy"]
+    },
+    "AroLinksSettings": {
+      "title": "AroLinksSettings",
+      "description": "Admin-only Cloud Vault storing AroLinks API URL and API Token so credentials survive container restarts",
+      "type": "object",
+      "properties": {
+        "apiUrl": { "type": "string", "maxLength": 500 },
+        "apiToken": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["apiUrl", "apiToken", "updatedAt", "updatedBy"]
+    },
+    "CategorySettings": {
+      "title": "CategorySettings",
+      "description": "Admin-managed exam categories with uploaded thumbnails/logos, horizontal or vertical layouts, book assignments, and per-book media overrides",
+      "type": "object",
+      "properties": {
+        "gateEnabled": { "type": "boolean" },
+        "pickerLayout": { "type": "string", "enum": ["horizontal", "vertical"] },
+        "defaultExamLayout": { "type": "string", "enum": ["horizontal", "vertical"] },
+        "categories": { "type": "array", "description": "Up to 40 ordered exam categories" },
+        "bookMetaOverrides": { "type": "object", "description": "Map of bookId to custom uploaded thumbnailUrl and logoUrl" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["gateEnabled", "pickerLayout", "defaultExamLayout", "categories", "bookMetaOverrides", "updatedAt", "updatedBy"]
+    },
+    "ExternalMockLink": {
+      "title": "ExternalMockLink",
+      "description": "Admin-managed external free mock test link card displayed inside RaavanKingX branded hub",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 240 },
+        "url": { "type": "string", "minLength": 8, "maxLength": 500 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "badgeText": { "type": "string", "maxLength": 32 },
+        "layoutOrder": { "type": "integer" },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "title", "category", "url", "layoutOrder", "enabled", "updatedAt", "updatedBy"]
     }
   },
   "firestore": {
@@ -308,6 +464,38 @@
     "/portalBroadcasts/{broadcastId}": {
       "schema": { "$ref": "#/entities/PortalBroadcast" },
       "description": "Real-time live broadcast banner state (latest document)"
+    },
+    "/voiceSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/VoiceSettings" },
+      "description": "Hidden background voice slots configuration (main document)"
+    },
+    "/portalAnnouncements/{announcementId}": {
+      "schema": { "$ref": "#/entities/PortalAnnouncement" },
+      "description": "Advanced announcements with voice audio URLs and live engagement counts"
+    },
+    "/publicAudio/{audioId}": {
+      "schema": { "$ref": "#/entities/PublicAudio" },
+      "description": "Uploaded voice audio metadata documents"
+    },
+    "/publicAudio/{audioId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/PublicAudioChunk" },
+      "description": "Chunked base64 payloads for voice audio files"
+    },
+    "/leaderboardProfiles/{playerId}": {
+      "schema": { "$ref": "#/entities/LeaderboardProfile" },
+      "description": "Public non-PII student rank and usage leaderboard profiles mirrored by admin"
+    },
+    "/arolinksSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AroLinksSettings" },
+      "description": "Strict admin-only Cloud Vault for AroLinks API URL and Token persistence (main document)"
+    },
+    "/categorySettings/{settingId}": {
+      "schema": { "$ref": "#/entities/CategorySettings" },
+      "description": "Public-readable exam category system config, layouts, and custom thumbnails/logos (main document)"
+    },
+    "/externalMockLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/ExternalMockLink" },
+      "description": "Admin-managed external free mock test links displayed with RaavanKingX branding and Telegram CTA"
     }
   }
 }

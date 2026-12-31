@@ -3,6 +3,7 @@ import { getToken as getAppCheckToken, initializeAppCheck, ReCaptchaV3Provider, 
 import { GoogleAuthProvider, getAuth, signInWithPopup, signOut } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { getShieldHeaders } from './shield';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -31,16 +32,17 @@ export function isAppCheckConfigured(): boolean {
 }
 
 export async function getAppCheckHeaders(): Promise<Record<string, string>> {
-  if (!appCheckInstance) return {};
+  const shieldHeaders = getShieldHeaders();
+  if (!appCheckInstance) return shieldHeaders;
   try {
     const res = await getAppCheckToken(appCheckInstance, false);
     if (res?.token) {
-      return { 'X-Firebase-AppCheck': res.token };
+      return { ...shieldHeaders, 'X-Firebase-AppCheck': res.token };
     }
   } catch {
     // Non-fatal in monitor mode; enforced endpoints handle missing token cleanly on server
   }
-  return {};
+  return shieldHeaders;
 }
 
 

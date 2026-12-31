@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -13,11 +13,13 @@ import {
   Globe,
   History,
   Layers,
+  LayoutGrid,
   Loader2,
   Megaphone,
   Menu,
   Play,
   RotateCcw,
+  Rows3,
   Search,
   Send,
   ShieldCheck,
@@ -29,41 +31,65 @@ import {
   Zap,
 } from 'lucide-react';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { STUDY_BOOKS, type StudyBook } from '../data/examLibrary';
+import { type StudyBook } from '../data/examLibrary';
 import { db, getAppCheckHeaders } from '../lib/firebase';
+import { buildPortalSecurityHeaders } from '../lib/portalHeaders';
 import { DEFAULT_LOGO_URL, handleLogoError, safeHref } from '../lib/url';
 import type {
+  CategorySettings,
   CustomBookRecord,
   DeviceActivationInfo,
+  ExternalMockLinkItem,
+  LeaderboardAttemptSubmitResult,
   SiteFontFamily,
   SiteSettings,
   SiteTextAccent,
   SiteThemeMode,
+  StudentLeaderboardProfile,
 } from '../types/raavankingx';
+import { AdSenseSlot } from './AdSenseSlot';
 import { BannerCarousel } from './BannerCarousel';
 import { BrandMark } from './BrandMark';
+import { ExternalMockLinksSection } from './ExternalMockLinksSection';
+import { LeaderboardSection } from './LeaderboardSection';
+import { LiveRankSpotlightBar } from './LiveRankSpotlightBar';
+import NcertBooksSection from './NcertBooksSection';
+import RkxBooksSection from './RkxBooksSection';
 import { PortalDrawer, type PortalFontScale } from './PortalDrawer';
+import {
+  RecentTestsSection,
+  type RecentTestAttemptPayload,
+  type RecentTestsStats,
+} from './RecentTestsSection';
 import { SocialLinksBar } from './SocialLinksBar';
+import { StudentNameModal } from './StudentNameModal';
 
 interface ExamPortalProps {
   deviceId: string;
   siteSettings: SiteSettings;
   deviceStatus: DeviceActivationInfo;
+  categorySettings?: CategorySettings;
+  externalMockLinks?: ExternalMockLinkItem[];
+  selectedCategoryId?: string | null;
+  onSelectCategory?: (categoryId: string | null) => void;
+  onOpenCategoryPicker?: () => void;
   themeMode: SiteThemeMode;
   textAccent: SiteTextAccent;
   fontFamily: SiteFontFamily;
   fontScale: PortalFontScale;
   booksRefreshVersion?: number;
+  leaderboardRefreshVersion?: number;
   onChangeTheme: (mode: SiteThemeMode) => void;
   onToggleAccent: (accent: SiteTextAccent) => void;
   onChangeFontFamily: (font: SiteFontFamily) => void;
   onChangeFontScale: (scale: PortalFontScale) => void;
   onOpenAnnouncement: () => void;
+  onRequireActivation?: () => void;
   onDeactivateLocalView: () => void;
 }
 
 type Lang = 'hi' | 'en';
-type PortalTab = 'mocks' | 'library' | 'smart_mix' | 'history' | 'notes';
+type PortalTab = 'mocks' | 'library' | 'smart_mix' | 'leaderboard' | 'history' | 'notes' | 'free_links';
 type TestMode = 'instant' | 'mock';
 
 interface CatalogBook {
@@ -75,6 +101,9 @@ interface CatalogBook {
   autoTranslate?: boolean;
   isMockSeries?: boolean;
   hasCustomHtml?: boolean;
+  thumbnailUrl?: string;
+  coverImageUrl?: string;
+  logoUrl?: string;
 }
 
 type BilingualText = string | { en?: string; hi?: string };
@@ -212,6 +241,8 @@ function isFullMockBook(b: CatalogBook): boolean {
       b.hasCustomHtml ||
       b.id.startsWith('spidy-') ||
       b.id.startsWith('ankit-') ||
+      b.id.startsWith('boe-') ||
+      b.id.startsWith('tb-') ||
       classifySubjectGroup(b.subject, b.name) === 'Full Mock Tests' ||
       b.subject.toLowerCase().includes('mock')
   );
@@ -226,13 +257,13 @@ function classifyMockExamGroup(book: CatalogBook): string {
   if (/POLICE|CONSTABLE|\bSI\b|DELHI POLICE|UP POLICE|BIHAR|DEFENCE|ARMY|NAVY|AIRFORCE|AGNIVEER|\bNDA\b|\bCDS\b|CAPF/.test(s)) {
     return 'Police & Defence';
   }
-  if (/BANK|IBPS|\bSBI\b|\bRBI\b|CLERK|\bSO\b|INSURANCE/.test(s)) {
+  if (/BANK|IBPS|\bSBI\b|\bRBI\b|\bLIC\b|NABARD|\bUIIC\b|CLERK|\bSO\b|INSURANCE|RURAL BANK|ECONOMICS/.test(s)) {
     return 'Banking';
   }
   if (/\bSSC\b|CGL|CHSL|\bMTS\b|\bGD\b|CPO|STENO|SELECTION\s*POST|PYQ/.test(s)) {
     return 'SSC Exams';
   }
-  if (/MATH|CALCULATION|REASONING/.test(s)) {
+  if (/MATH|QUANTITATIVE|CALCULATION|REASONING|MENTAL ABILITY/.test(s)) {
     return 'Maths & Reasoning';
   }
   if (/VOCAB|ENGLISH|GRAMMAR|ERROR\s*PRO|BLACK\s*BOOK|IDIOM|SYNONYM|COMPREHENSION/.test(s)) {
@@ -266,21 +297,54 @@ export function ExamPortal({
   deviceId,
   siteSettings,
   deviceStatus: _deviceStatus,
+  categorySettings,
+  externalMockLinks = [],
+  selectedCategoryId = null,
+  onSelectCategory,
+  onOpenCategoryPicker,
   themeMode,
   textAccent,
   fontFamily,
   fontScale: appFontScale,
   booksRefreshVersion = 0,
+  leaderboardRefreshVersion = 0,
   onChangeTheme,
   onToggleAccent,
   onChangeFontFamily,
   onChangeFontScale,
   onOpenAnnouncement,
+  onRequireActivation,
   onDeactivateLocalView: _onDeactivateLocalView,
 }: ExamPortalProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [lang, setLang] = useState<Lang>('hi');
   const [activeTab, setActiveTab] = useState<PortalTab>('library');
+  const [recentTestActive, setRecentTestActive] = useState(false);
+  const [recentStats, setRecentStats] = useState<RecentTestsStats>({
+    totalBatches: 0,
+    totalSets: 0,
+    totalQuestions: 0,
+  });
+
+  // Leaderboard & Student Name State
+  const STUDENT_NAME_CACHE_KEY = 'rkx_student_name_v1';
+  const [studentProfile, setStudentProfile] = useState<StudentLeaderboardProfile | null>(null);
+  const [cachedStudentName, setCachedStudentName] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STUDENT_NAME_CACHE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [nameModalOpen, setNameModalOpen] = useState(false);
+  const [nameModalMode, setNameModalMode] = useState<'start' | 'edit'>('start');
+  const [nameModalTestTitle, setNameModalTestTitle] = useState<string | undefined>(undefined);
+  const [nameModalSaving, setNameModalSaving] = useState(false);
+  const [nameModalError, setNameModalError] = useState<string | null>(null);
+  const pendingAfterNameRef = useRef<(() => void) | null>(null);
+  const testStartedAtRef = useRef<number>(Date.now());
+  const [lastRankResult, setLastRankResult] = useState<LeaderboardAttemptSubmitResult | null>(null);
+  const [localLeaderboardVersion, setLocalLeaderboardVersion] = useState(0);
 
   // Real Books & Mock Series Catalog State
   const [books, setBooks] = useState<CatalogBook[]>([]);
@@ -295,6 +359,7 @@ export function ExamPortal({
   const [selectedBook, setSelectedBook] = useState<BookDetail | null>(null);
   const [loadingBookDetail, setLoadingBookDetail] = useState(false);
   const [chapterSearch, setChapterSearch] = useState('');
+  const [chapterVisibleLimit, setChapterVisibleLimit] = useState(150);
   const [chosenChapter, setChosenChapter] = useState<BookChapterMeta | 'all' | null>(null);
   const [resolvingChapterCount, setResolvingChapterCount] = useState(false);
 
@@ -316,9 +381,10 @@ export function ExamPortal({
   const [smartLoadingChaps, setSmartLoadingChaps] = useState(false);
   const [smartError, setSmartError] = useState<string | null>(null);
 
-  // Study Notes State (Built-in + Admin Custom Books with chapters)
+  // Study Notes State (Admin Custom Study Guides)
   const [customNoteBooks, setCustomNoteBooks] = useState<StudyBook[]>([]);
   const [selectedNoteBook, setSelectedNoteBook] = useState<StudyBook | null>(null);
+  const [notesSubTab, setNotesSubTab] = useState<'ncert' | 'rkx_books'>('ncert');
   const [activeNoteChapIdx, setActiveNoteChapIdx] = useState(0);
 
   // Active Test Runner State
@@ -352,14 +418,18 @@ export function ExamPortal({
     try {
       const appCheckHeaders = await getAppCheckHeaders();
       const res = await fetch(`/api/portal/books?deviceId=${encodeURIComponent(deviceId)}`, {
-        headers: { 'x-device-id': deviceId, ...appCheckHeaders },
+        headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders),
       });
       const text = await res.text();
-      let data: { ok?: boolean; books?: CatalogBook[]; error?: string } = {};
+      let data: { ok?: boolean; books?: CatalogBook[]; error?: string; code?: string } = {};
       try {
         data = JSON.parse(text);
       } catch {
         throw new Error(`Invalid server response (HTTP ${res.status})`);
+      }
+      if (res.status === 403 && (data.code === 'KEY_REQUIRED' || data.code === 'DEVICE_BLOCKED')) {
+        onRequireActivation?.();
+        return;
       }
       if (!res.ok || !data.books) {
         throw new Error(data.error || `Could not load books (HTTP ${res.status})`);
@@ -370,7 +440,7 @@ export function ExamPortal({
     } finally {
       setLoadingBooks(false);
     }
-  }, [deviceId]);
+  }, [deviceId, onRequireActivation]);
 
   useEffect(() => {
     void loadBooksCatalog();
@@ -484,13 +554,18 @@ export function ExamPortal({
     setBooksError(null);
     setChosenChapter(null);
     setChapterSearch('');
+    setChapterVisibleLimit(150);
     try {
       const appCheckHeaders = await getAppCheckHeaders();
       const res = await fetch(
         `/api/portal/books/${encodeURIComponent(bookId)}?deviceId=${encodeURIComponent(deviceId)}`,
-        { headers: { 'x-device-id': deviceId, ...appCheckHeaders } }
+        { headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders) }
       );
       const data = await res.json();
+      if (res.status === 403 && (data?.code === 'KEY_REQUIRED' || data?.code === 'DEVICE_BLOCKED')) {
+        onRequireActivation?.();
+        return;
+      }
       if (!res.ok || !data.book) {
         throw new Error(data.error || 'Failed to load book chapters.');
       }
@@ -525,11 +600,10 @@ export function ExamPortal({
             `/api/portal/books/${encodeURIComponent(bid)}/grade?deviceId=${encodeURIComponent(deviceId)}`,
             {
               method: 'POST',
-              headers: {
+              headers: buildPortalSecurityHeaders(deviceId, {
                 'Content-Type': 'application/json',
-                'x-device-id': deviceId,
                 ...appCheckHeaders,
-              },
+              }),
               body: JSON.stringify({ questionIds: chunk }),
             }
           );
@@ -560,7 +634,7 @@ export function ExamPortal({
       const appCheckHeaders = await getAppCheckHeaders();
       const res = await fetch(
         `/api/portal/books/${encodeURIComponent(selectedBook.bookId)}/questions?${qs.toString()}`,
-        { headers: { 'x-device-id': deviceId, ...appCheckHeaders } }
+        { headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders) }
       );
       if (res.ok) {
         const data = await res.json();
@@ -590,15 +664,176 @@ export function ExamPortal({
     }
   }
 
+  // Load saved student leaderboard profile on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = await getAppCheckHeaders();
+        const res = await fetch(
+          `/api/portal/leaderboard/profile?deviceId=${encodeURIComponent(deviceId)}`,
+          { headers: buildPortalSecurityHeaders(deviceId, headers) }
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as { ok?: boolean; profile?: StudentLeaderboardProfile | null };
+        if (cancelled) return;
+        if (json?.profile) {
+          setStudentProfile(json.profile);
+          setCachedStudentName(json.profile.displayName);
+          try {
+            localStorage.setItem(STUDENT_NAME_CACHE_KEY, json.profile.displayName);
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [deviceId]);
+
+  // Real active usage time heartbeat (every 60s strictly when visible)
+  useEffect(() => {
+    if (!studentProfile) return;
+    const timer = window.setInterval(async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const headers = await getAppCheckHeaders();
+        const res = await fetch(`/api/portal/leaderboard/heartbeat?deviceId=${encodeURIComponent(deviceId)}`, {
+          method: 'POST',
+          headers: buildPortalSecurityHeaders(deviceId, { 'Content-Type': 'application/json', ...headers }),
+          body: JSON.stringify({ deviceId, deltaSec: 60 }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { addedSec?: number; totalUsageSeconds?: number };
+        if (data.addedSec && data.addedSec > 0 && typeof data.totalUsageSeconds === 'number') {
+          setStudentProfile((prev) =>
+            prev ? { ...prev, totalUsageSeconds: data.totalUsageSeconds! } : prev
+          );
+        }
+      } catch {
+        // silent retry next minute
+      }
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [deviceId, studentProfile?.playerId]);
+
+  const ensureStudentName = useCallback(
+    (testTitle: string, proceed: () => void): boolean => {
+      const hasName = Boolean((studentProfile?.displayName || cachedStudentName).trim().length >= 2);
+      if (hasName) return true;
+      pendingAfterNameRef.current = proceed;
+      setNameModalMode('start');
+      setNameModalTestTitle(testTitle);
+      setNameModalError(null);
+      setNameModalOpen(true);
+      return false;
+    },
+    [studentProfile?.displayName, cachedStudentName]
+  );
+
+  const handleSaveStudentName = useCallback(
+    async (newName: string) => {
+      setNameModalSaving(true);
+      setNameModalError(null);
+      try {
+        const headers = await getAppCheckHeaders();
+        const res = await fetch(`/api/portal/leaderboard/profile?deviceId=${encodeURIComponent(deviceId)}`, {
+          method: 'POST',
+          headers: buildPortalSecurityHeaders(deviceId, { 'Content-Type': 'application/json', ...headers }),
+          body: JSON.stringify({ deviceId, displayName: newName }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          profile?: StudentLeaderboardProfile;
+          error?: string;
+          code?: string;
+        };
+        if (res.status === 403 && (json.code === 'KEY_REQUIRED' || json.code === 'DEVICE_BLOCKED')) {
+          setNameModalOpen(false);
+          onRequireActivation?.();
+          return;
+        }
+        if (!res.ok || !json.profile) {
+          throw new Error(json.error || 'Could not save your name. Please try again.');
+        }
+        setStudentProfile(json.profile);
+        setCachedStudentName(json.profile.displayName);
+        try {
+          localStorage.setItem(STUDENT_NAME_CACHE_KEY, json.profile.displayName);
+        } catch {
+          // ignore
+        }
+        setLocalLeaderboardVersion((v) => v + 1);
+        const cb = pendingAfterNameRef.current;
+        pendingAfterNameRef.current = null;
+        setNameModalOpen(false);
+        setNameModalTestTitle(undefined);
+        if (cb) cb();
+      } catch (err) {
+        setNameModalError(err instanceof Error ? err.message : 'Unable to save name.');
+      } finally {
+        setNameModalSaving(false);
+      }
+    },
+    [deviceId, onRequireActivation]
+  );
+
+  const submitLeaderboardAttempt = useCallback(
+    async (payload: {
+      attemptId: string;
+      testTitle: string;
+      source: 'book' | 'recent' | 'smart_mix' | 'html_mock';
+      mode: string;
+      total: number;
+      correct: number;
+      wrong: number;
+      score: number;
+      maxScore: number;
+      durationSec: number;
+    }): Promise<LeaderboardAttemptSubmitResult | null> => {
+      const displayName = (studentProfile?.displayName || cachedStudentName).trim();
+      if (displayName.length < 2) return null;
+      try {
+        const headers = await getAppCheckHeaders();
+        const res = await fetch(`/api/portal/leaderboard/attempt?deviceId=${encodeURIComponent(deviceId)}`, {
+          method: 'POST',
+          headers: buildPortalSecurityHeaders(deviceId, { 'Content-Type': 'application/json', ...headers }),
+          body: JSON.stringify({ deviceId, displayName, ...payload }),
+        });
+        if (!res.ok) return null;
+        const json = (await res.json()) as LeaderboardAttemptSubmitResult;
+        if (json?.ok && json.profile) {
+          setStudentProfile(json.profile);
+          setLocalLeaderboardVersion((v) => v + 1);
+          return json;
+        }
+      } catch {
+        // non-fatal
+      }
+      return null;
+    },
+    [deviceId, studentProfile?.displayName, cachedStudentName]
+  );
+
   async function startBookSetTest(
     book: BookDetail,
     chapter: BookChapterMeta | 'all',
     setIndex: number,
     mode: TestMode,
-    customLimit = 25
+    customLimit = 25,
+    skipNameCheck = false
   ) {
+    const label = customLimit > 25 ? `${book.bookName} — Full Paper` : `${book.bookName} — Set ${setIndex + 1}`;
+    if (!skipNameCheck && !ensureStudentName(label, () => void startBookSetTest(book, chapter, setIndex, mode, customLimit, true))) {
+      return;
+    }
     setLaunchingTest(true);
     setBooksError(null);
+    setLastRankResult(null);
     try {
       const effectiveLimit = customLimit > 25 ? Math.min(500, Math.floor(customLimit)) : 25;
       const offset = customLimit > 25 ? 0 : setIndex * 25;
@@ -613,9 +848,13 @@ export function ExamPortal({
       const appCheckHeaders = await getAppCheckHeaders();
       const res = await fetch(
         `/api/portal/books/${encodeURIComponent(book.bookId)}/questions?${qs.toString()}`,
-        { headers: { 'x-device-id': deviceId, ...appCheckHeaders } }
+        { headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders) }
       );
       const data = await res.json();
+      if (res.status === 403 && (data?.code === 'KEY_REQUIRED' || data?.code === 'DEVICE_BLOCKED')) {
+        onRequireActivation?.();
+        return;
+      }
       if (!res.ok || !Array.isArray(data.questions) || data.questions.length === 0) {
         throw new Error(data.error || 'No questions available in this set.');
       }
@@ -627,10 +866,24 @@ export function ExamPortal({
       }));
 
       const chapTitle = chapter === 'all' ? 'Full Book Mix' : readText(chapter.chapterName, lang);
+      const apiDuration = Number(data.durationMinutes);
+      const apiTotal = Number(data.total) || loaded.length;
       const durationMinutes =
         book.bookId.startsWith('custom-') && book.durationMinutes && chapter === 'all'
           ? book.durationMinutes
-          : Math.max(10, Math.round(loaded.length * 0.6));
+          : Number.isFinite(apiDuration) && apiDuration > 0
+            ? loaded.length >= apiTotal
+              ? Math.max(5, Math.round(apiDuration))
+              : Math.max(5, Math.round((loaded.length / Math.max(1, apiTotal)) * apiDuration))
+            : Math.max(10, Math.round(loaded.length * 0.6));
+      const marksPerQuestion =
+        Number.isFinite(Number(data.marksPerQuestion)) && Number(data.marksPerQuestion) > 0
+          ? Number(data.marksPerQuestion)
+          : book.marksPerQuestion || 2;
+      const negativeMark =
+        Number.isFinite(Number(data.negativeMark)) && Number(data.negativeMark) >= 0
+          ? Number(data.negativeMark)
+          : book.negativeMark ?? 0.5;
 
       setGradeMap({});
       setAnswers({});
@@ -639,6 +892,7 @@ export function ExamPortal({
       setSubmitted(false);
       setSolutionFilter('all');
       setSecondsLeft(durationMinutes * 60);
+      testStartedAtRef.current = Date.now();
       setActiveTest({
         title:
           customLimit > 25
@@ -648,8 +902,8 @@ export function ExamPortal({
         mode,
         questions: loaded,
         durationMinutes,
-        marksPerQuestion: book.marksPerQuestion || 2,
-        negativeMark: book.negativeMark ?? 0.5,
+        marksPerQuestion,
+        negativeMark,
       });
     } catch (err) {
       setBooksError(err instanceof Error ? err.message : 'Unable to start test.');
@@ -658,16 +912,23 @@ export function ExamPortal({
     }
   }
 
-  async function launchStandaloneHtmlMock(bookId: string, name: string) {
+  async function launchStandaloneHtmlMock(bookId: string, name: string, skipNameCheck = false) {
+    if (!skipNameCheck && !ensureStudentName(name, () => void launchStandaloneHtmlMock(bookId, name, true))) {
+      return;
+    }
     setLaunchingTest(true);
     setBooksError(null);
     try {
       const appCheckHeaders = await getAppCheckHeaders();
       const res = await fetch(
         `/api/portal/books/${encodeURIComponent(bookId)}/html-mock?deviceId=${encodeURIComponent(deviceId)}`,
-        { headers: { 'x-device-id': deviceId, ...appCheckHeaders } }
+        { headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders) }
       );
       const data = await res.json();
+      if (res.status === 403 && (data?.code === 'KEY_REQUIRED' || data?.code === 'DEVICE_BLOCKED')) {
+        onRequireActivation?.();
+        return;
+      }
       if (!res.ok || !data.html) {
         throw new Error(data.error || 'Could not load HTML mock test.');
       }
@@ -689,7 +950,7 @@ export function ExamPortal({
         smartSelectedBookIds.map(async (bid) => {
           const res = await fetch(
             `/api/portal/books/${encodeURIComponent(bid)}?deviceId=${encodeURIComponent(deviceId)}`,
-            { headers: { 'x-device-id': deviceId, ...appCheckHeaders } }
+            { headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders) }
           );
           const d = await res.json();
           return d?.ok ? (d.book as BookDetail) : null;
@@ -708,7 +969,12 @@ export function ExamPortal({
       for (const bk of details) {
         if (!bk) continue;
         for (const ch of bk.chapters || []) {
-          if (Number(ch.questionsCount || 0) > 0 || bk.bookId.startsWith('spidy-')) {
+          if (
+            Number(ch.questionsCount || 0) > 0 ||
+            bk.bookId.startsWith('spidy-') ||
+            bk.bookId.startsWith('boe-') ||
+            bk.bookId.startsWith('tb-')
+          ) {
             list.push({
               key: `${bk.bookId}||${ch.chapterId}`,
               bookId: bk.bookId,
@@ -734,10 +1000,14 @@ export function ExamPortal({
     }
   }
 
-  async function launchSmartMixTest(mode: TestMode) {
+  async function launchSmartMixTest(mode: TestMode, skipNameCheck = false) {
     if (smartSelectedChapKeys.length === 0) return;
+    if (!skipNameCheck && !ensureStudentName('Smart Mix Practice', () => void launchSmartMixTest(mode, true))) {
+      return;
+    }
     setLaunchingTest(true);
     setSmartError(null);
+    setLastRankResult(null);
     try {
       const selectedPools = smartLoadedChapters
         .filter((c) => smartSelectedChapKeys.includes(c.key))
@@ -756,7 +1026,7 @@ export function ExamPortal({
           const appCheckHeaders = await getAppCheckHeaders();
           const res = await fetch(
             `/api/portal/books/${encodeURIComponent(pool.bookId)}/questions?${qs.toString()}`,
-            { headers: { 'x-device-id': deviceId, ...appCheckHeaders } }
+            { headers: buildPortalSecurityHeaders(deviceId, appCheckHeaders) }
           );
           if (!res.ok) return [] as PortalQuestion[];
           const data = await res.json();
@@ -804,6 +1074,7 @@ export function ExamPortal({
       setSubmitted(false);
       setSolutionFilter('all');
       setSecondsLeft(15 * 60);
+      testStartedAtRef.current = Date.now();
       setActiveTest({
         title: `Smart Mix Practice (${mixed.length} Qs)`,
         subtitle: `${selectedPools.length} Selected Chapters · Real PYQ Mix`,
@@ -863,8 +1134,9 @@ export function ExamPortal({
       const attempted = correct + wrong;
       const accuracy = attempted > 0 ? Math.round((correct / attempted) * 100) : 0;
 
+      const histId = `hist_${Date.now()}`;
       saveHistoryEntry({
-        id: `hist_${Date.now()}`,
+        id: histId,
         title: activeTest.title,
         mode: activeTest.mode,
         correct,
@@ -876,6 +1148,22 @@ export function ExamPortal({
         timestamp: new Date().toISOString(),
       });
       setSubmitted(true);
+      const maxScore = Math.max(total, total * activeTest.marksPerQuestion);
+      const durationSec = Math.max(1, Math.round((Date.now() - testStartedAtRef.current) / 1000));
+      void submitLeaderboardAttempt({
+        attemptId: histId,
+        testTitle: activeTest.title,
+        source: activeTest.title.startsWith('Smart Mix') ? 'smart_mix' : 'book',
+        mode: activeTest.mode,
+        total,
+        correct,
+        wrong,
+        score,
+        maxScore,
+        durationSec,
+      }).then((res) => {
+        if (res) setLastRankResult(res);
+      });
     } finally {
       setGradingNow(false);
     }
@@ -887,6 +1175,64 @@ export function ExamPortal({
     return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   }
 
+  const enabledCategories = useMemo(
+    () =>
+      [...(categorySettings?.categories || [])]
+        .filter((c) => c.enabled)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
+    [categorySettings?.categories]
+  );
+
+  const activeCategory = useMemo(
+    () => enabledCategories.find((c) => c.id === selectedCategoryId) || null,
+    [enabledCategories, selectedCategoryId]
+  );
+
+  const activeExamLayout: 'horizontal' | 'vertical' =
+    activeCategory?.layout || categorySettings?.defaultExamLayout || 'horizontal';
+
+  const getBookVisuals = useCallback(
+    (bk: CatalogBook) => {
+      const ov = categorySettings?.bookMetaOverrides?.[bk.id];
+      return {
+        thumb: ov?.thumbnailUrl || bk.thumbnailUrl || bk.coverImageUrl || '',
+        logo: ov?.logoUrl || bk.logoUrl || '',
+      };
+    },
+    [categorySettings?.bookMetaOverrides]
+  );
+
+  const categoryBookIdSet = useMemo(() => {
+    if (!activeCategory) return null;
+    return new Set(activeCategory.bookIds || []);
+  }, [activeCategory]);
+
+  const activeCategoryOrderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    if (activeCategory) {
+      (activeCategory.bookIds || []).forEach((id, idx) => map.set(id, idx));
+    }
+    return map;
+  }, [activeCategory]);
+
+  const activeCategoryBooks = useMemo(() => {
+    if (!activeCategory) return [];
+    const byId = new Map<string, CatalogBook>();
+    for (const bk of books) byId.set(bk.id, bk);
+    const ordered: CatalogBook[] = [];
+    for (const id of activeCategory.bookIds || []) {
+      const found = byId.get(id);
+      if (found) ordered.push(found);
+    }
+    return ordered;
+  }, [activeCategory, books]);
+
+  const filteredActiveCategoryBooks = useMemo(() => {
+    const q = (activeTab === 'mocks' ? mockSearch : bookSearch).trim().toLowerCase();
+    if (!q) return activeCategoryBooks;
+    return activeCategoryBooks.filter((b) => `${b.name} ${b.subject}`.toLowerCase().includes(q));
+  }, [activeCategoryBooks, activeTab, mockSearch, bookSearch]);
+
   const subjectGroups = useMemo(() => {
     const set = new Set<string>(['All']);
     books.forEach((b) => set.add(classifySubjectGroup(b.subject, b.name)));
@@ -895,14 +1241,21 @@ export function ExamPortal({
 
   const filteredBooks = useMemo(() => {
     const q = bookSearch.trim().toLowerCase();
-    return books.filter((b) => {
+    const list = books.filter((b) => {
+      if (categoryBookIdSet && !categoryBookIdSet.has(b.id)) return false;
       if (subjectFilter !== 'All' && classifySubjectGroup(b.subject, b.name) !== subjectFilter) {
         return false;
       }
       if (q && !`${b.name} ${b.subject}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [books, bookSearch, subjectFilter]);
+    if (activeCategory) {
+      return [...list].sort(
+        (a, b) => (activeCategoryOrderMap.get(a.id) ?? 9999) - (activeCategoryOrderMap.get(b.id) ?? 9999)
+      );
+    }
+    return list;
+  }, [books, bookSearch, subjectFilter, categoryBookIdSet, activeCategory, activeCategoryOrderMap]);
 
   const totalLibraryQuestions = useMemo(
     () => books.reduce((sum, b) => sum + (b.questions || 0), 0),
@@ -915,6 +1268,10 @@ export function ExamPortal({
     () => allMockBooks.reduce((sum, b) => sum + (b.chapters || 0), 0),
     [allMockBooks]
   );
+
+  const combinedMockPaperCount = totalMockPaperCount + recentStats.totalSets;
+  const combinedSeriesCount = books.length + recentStats.totalBatches;
+  const combinedTotalQuestions = totalLibraryQuestions + recentStats.totalQuestions;
 
   const mockExamGroups = useMemo(() => {
     const order = [
@@ -937,13 +1294,14 @@ export function ExamPortal({
   const filteredMockBooks = useMemo(() => {
     const q = mockSearch.trim().toLowerCase();
     return allMockBooks.filter((b) => {
+      if (categoryBookIdSet && !categoryBookIdSet.has(b.id)) return false;
       if (mockExamFilter !== 'All Series' && classifyMockExamGroup(b) !== mockExamFilter) {
         return false;
       }
       if (q && !`${b.name} ${b.subject}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [allMockBooks, mockSearch, mockExamFilter]);
+  }, [allMockBooks, mockSearch, mockExamFilter, categoryBookIdSet]);
 
   const historyStats = useMemo(() => {
     if (history.length === 0) {
@@ -1046,7 +1404,7 @@ export function ExamPortal({
               />
               <div className="min-w-0">
                 <h2 className="text-sm sm:text-base font-bold rkx-text-primary truncate">
-                  {activeTest.title.replace(/ankitprep/gi, siteSettings.brandName || 'RaavanKingX')}
+                  {activeTest.title.replace(/pareeksha\s*kendra|\bpareeksha\b|ankitprep|\bankit\s*prep\b|\bsph\b/gi, siteSettings.brandName || 'RaavanKingX')}
                 </h2>
                 <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent truncate">
                   {siteSettings.brandName} · {siteSettings.poweredByText}
@@ -1405,6 +1763,42 @@ export function ExamPortal({
                   </div>
                 </div>
 
+                {lastRankResult && (
+                  <div className="mt-5 rounded-2xl border border-amber-400/45 bg-gradient-to-r from-amber-500/15 via-cyan-500/10 to-amber-500/15 p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="h-11 w-11 rounded-xl bg-amber-400 text-slate-950 font-mono-tabular font-black text-base flex items-center justify-center shrink-0">
+                        #{lastRankResult.rank}
+                      </div>
+                      <div>
+                        <p className="text-sm font-extrabold rkx-text-primary">
+                          Rank Updated for {lastRankResult.profile.displayName}!
+                        </p>
+                        <p className="text-xs rkx-text-muted">
+                          +{lastRankResult.pointsEarned} Rank Pts · Tier: {lastRankResult.profile.tier}
+                          {lastRankResult.rankDelta > 0 ? ` · Climbed +${lastRankResult.rankDelta}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTest(null);
+                        setActiveTab('leaderboard');
+                      }}
+                      className="rounded-xl rkx-cta-primary px-4 py-2 text-xs font-extrabold uppercase tracking-wider"
+                    >
+                      View Live Ranks
+                    </button>
+                  </div>
+                )}
+
+                <AdSenseSlot
+                  placementId="result_summary"
+                  siteSettings={siteSettings}
+                  isActiveMock={false}
+                  className="mt-5"
+                />
+
                 {/* Solution Filter Pills */}
                 <div className="mt-6 flex flex-wrap items-center gap-2">
                   {(['all', 'wrong', 'correct', 'unattempted'] as const).map((f) => (
@@ -1613,6 +2007,19 @@ export function ExamPortal({
             </button>
             <button
               type="button"
+              onClick={() => {
+                setActiveTab('leaderboard');
+                setSelectedBook(null);
+              }}
+              className={`inline-flex items-center gap-1 hover:opacity-100 transition-colors whitespace-nowrap ${
+                activeTab === 'leaderboard' ? 'text-amber-500 font-bold' : ''
+              }`}
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              Ranks
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('history')}
               className={`hover:opacity-100 transition-colors whitespace-nowrap ${
                 activeTab === 'history' ? 'rkx-text-accent font-bold' : ''
@@ -1622,13 +2029,31 @@ export function ExamPortal({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('notes')}
+              onClick={() => {
+                setActiveTab('notes');
+                setSelectedNoteBook(null);
+              }}
               className={`hover:opacity-100 transition-colors whitespace-nowrap ${
                 activeTab === 'notes' ? 'rkx-text-accent font-bold' : ''
               }`}
             >
               Study Notes
             </button>
+            {externalMockLinks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('free_links');
+                  setSelectedBook(null);
+                  setSelectedNoteBook(null);
+                }}
+                className={`hover:opacity-100 transition-colors whitespace-nowrap ${
+                  activeTab === 'free_links' ? 'text-emerald-500 font-bold' : ''
+                }`}
+              >
+                Free Links
+              </button>
+            )}
           </nav>
 
           {/* Right Controls: Broadcast + Telegram (Language selector appears only when taking a Mock) */}
@@ -1661,13 +2086,15 @@ export function ExamPortal({
 
       <main id="top" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 space-y-6">
         {/* Mobile Navigation Pills (Color/Font controls live neatly inside the 3-line Menu Drawer) */}
-        <div className="grid grid-cols-5 md:hidden gap-1 p-1.5 rounded-2xl rkx-card border">
+        <div className={`grid ${externalMockLinks.length > 0 ? 'grid-cols-7' : 'grid-cols-6'} md:hidden gap-1 p-1.5 rounded-2xl rkx-card border`}>
           {[
             { id: 'mocks', label: 'Mocks' },
             { id: 'library', label: 'Books' },
             { id: 'smart_mix', label: 'Mix' },
+            { id: 'leaderboard', label: 'Ranks' },
             { id: 'history', label: 'Stats' },
             { id: 'notes', label: 'Notes' },
+            ...(externalMockLinks.length > 0 ? [{ id: 'free_links', label: 'Free' }] : []),
           ].map((t) => (
             <button
               key={t.id}
@@ -1676,7 +2103,7 @@ export function ExamPortal({
                 setActiveTab(t.id as PortalTab);
                 setSelectedBook(null);
               }}
-              className={`py-2 text-[11px] font-bold rounded-xl transition-colors ${
+              className={`py-2 text-[10px] sm:text-[11px] font-bold rounded-xl transition-colors ${
                 activeTab === t.id ? 'rkx-cta-primary' : 'rkx-text-muted'
               }`}
             >
@@ -1686,7 +2113,7 @@ export function ExamPortal({
         </div>
 
         {/* 7-Banner Carousel + Hero + Social Channels */}
-        {!selectedBook && !selectedNoteBook && (activeTab === 'library' || activeTab === 'mocks') && (
+        {!recentTestActive && !selectedBook && !selectedNoteBook && (activeTab === 'library' || activeTab === 'mocks') && (
           <section className="space-y-5">
             <BannerCarousel
               slides={siteSettings.homeBanners}
@@ -1710,37 +2137,41 @@ export function ExamPortal({
                   Practice directly from SSC, Railway (RRB), Police, Banking, Black Book Vocabulary, Pinnacle, Lucent, NCERT &amp; Current Affairs in Hindi and English with instant solutions or timed CBT simulation.
                 </p>
 
-                <div className="grid grid-cols-3 gap-3 max-w-lg pt-1">
+                <div className="grid grid-cols-3 gap-2 sm:gap-3 max-w-xl pt-1">
                   <button
                     type="button"
                     onClick={() => setActiveTab('mocks')}
-                    className="rounded-2xl border rkx-surface p-3 text-center hover:border-cyan-500/50 transition-colors"
+                    className="rounded-2xl border rkx-surface p-2.5 sm:p-3 text-center hover:border-cyan-500/50 transition-colors min-w-0"
                   >
-                    <p className="font-mono-tabular text-xl sm:text-2xl font-extrabold rkx-text-accent">
-                      {loadingBooks ? '...' : `${totalMockPaperCount}+`}
+                    <p className="font-mono-tabular text-[15px] sm:text-xl lg:text-2xl font-extrabold rkx-text-accent whitespace-nowrap">
+                      {loadingBooks && recentStats.totalSets === 0
+                        ? '...'
+                        : `${combinedMockPaperCount.toLocaleString('en-IN')}+`}
                     </p>
-                    <p className="text-[11px] rkx-text-muted">Mock Tests</p>
+                    <p className="text-[10px] sm:text-[11px] rkx-text-muted">Mock Tests</p>
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('library')}
-                    className="rounded-2xl border rkx-surface p-3 text-center hover:border-cyan-500/50 transition-colors"
+                    className="rounded-2xl border rkx-surface p-2.5 sm:p-3 text-center hover:border-cyan-500/50 transition-colors min-w-0"
                   >
-                    <p className="font-mono-tabular text-xl sm:text-2xl font-extrabold rkx-text-brand-accent">
-                      {loadingBooks ? '...' : books.length}
-                    </p>
-                    <p className="text-[11px] rkx-text-muted">Real Books &amp; Series</p>
-                  </button>
-                  <div className="rounded-2xl border rkx-surface p-3 text-center">
-                    <p className="font-mono-tabular text-xl sm:text-2xl font-extrabold rkx-text-primary">
-                      {loadingBooks
+                    <p className="font-mono-tabular text-[15px] sm:text-xl lg:text-2xl font-extrabold rkx-text-brand-accent whitespace-nowrap">
+                      {loadingBooks && recentStats.totalBatches === 0
                         ? '...'
-                        : totalLibraryQuestions > 0
-                          ? `${Math.round(totalLibraryQuestions / 1000)}k+`
+                        : combinedSeriesCount.toLocaleString('en-IN')}
+                    </p>
+                    <p className="text-[10px] sm:text-[11px] rkx-text-muted">Real Books &amp; Series</p>
+                  </button>
+                  <div className="rounded-2xl border rkx-surface p-2.5 sm:p-3 text-center min-w-0">
+                    <p className="font-mono-tabular text-[13px] sm:text-xl lg:text-2xl font-extrabold rkx-text-primary whitespace-nowrap">
+                      {loadingBooks && recentStats.totalQuestions === 0
+                        ? '...'
+                        : combinedTotalQuestions > 0
+                          ? `${combinedTotalQuestions.toLocaleString('en-IN')}+`
                           : historyStats.avgAccuracy + '%'}
                     </p>
-                    <p className="text-[11px] rkx-text-muted">
-                      {totalLibraryQuestions > 0 ? 'Real Questions' : 'Your Accuracy'}
+                    <p className="text-[10px] sm:text-[11px] rkx-text-muted">
+                      {combinedTotalQuestions > 0 ? 'Real Questions' : 'Your Accuracy'}
                     </p>
                   </div>
                 </div>
@@ -1753,7 +2184,7 @@ export function ExamPortal({
                   <span>Quick Practice Launch</span>
                 </div>
                 <p className="text-xs rkx-text-muted leading-relaxed">
-                  Browse all {allMockBooks.length || 'live'} Full Mock Test series or build a custom bilingual Smart Mix across books.
+                  Browse all {(allMockBooks.length + recentStats.totalBatches) || 'live'} Full Mock Test series or build a custom bilingual Smart Mix across books.
                 </p>
                 <div className="space-y-2">
                   <button
@@ -1777,6 +2208,12 @@ export function ExamPortal({
             </div>
 
             <SocialLinksBar siteSettings={siteSettings} />
+
+            <AdSenseSlot
+              placementId="top_banner"
+              siteSettings={siteSettings}
+              isActiveMock={Boolean(activeTest && !submitted) || Boolean(activeHtmlMock)}
+            />
           </section>
         )}
 
@@ -1797,11 +2234,340 @@ export function ExamPortal({
           </div>
         )}
 
+        {/* Live Real #1 Ranker & Highest Usage Spotlight Bar */}
+        {!selectedBook && !selectedNoteBook && !recentTestActive && (activeTab === 'library' || activeTab === 'mocks') && (
+          <LiveRankSpotlightBar
+            deviceId={deviceId}
+            studentProfile={studentProfile}
+            refreshVersion={leaderboardRefreshVersion + localLeaderboardVersion}
+            onOpenLeaderboard={() => {
+              setActiveTab('leaderboard');
+              setSelectedBook(null);
+            }}
+            onEnterName={() => {
+              pendingAfterNameRef.current = null;
+              setNameModalMode(studentProfile ? 'edit' : 'start');
+              setNameModalTestTitle(undefined);
+              setNameModalError(null);
+              setNameModalOpen(true);
+            }}
+          />
+        )}
+
+        {/* UPPER RECENT SECTION: All 14 Real Mock Series (5,623 Sets · 1,77,694+ Qs) — Protected */}
+        {!selectedBook && !selectedNoteBook && ((!activeCategory && (activeTab === 'library' || activeTab === 'mocks')) || recentTestActive) && (
+          <RecentTestsSection
+            deviceId={deviceId}
+            brandName={siteSettings.brandName}
+            onRequireActivation={onRequireActivation}
+            onActiveTestChange={setRecentTestActive}
+            onStatsLoaded={setRecentStats}
+            onEnsureStudentName={ensureStudentName}
+            onAttemptSubmitted={(payload: RecentTestAttemptPayload) => submitLeaderboardAttempt(payload)}
+            onOpenLeaderboard={() => setActiveTab('leaderboard')}
+          />
+        )}
+
+        {/* TAB: LIVE RANK & HIGHEST USAGE LEADERBOARD */}
+        {!recentTestActive && activeTab === 'leaderboard' && (
+          <LeaderboardSection
+            deviceId={deviceId}
+            brandName={siteSettings.brandName}
+            studentProfile={studentProfile}
+            refreshVersion={leaderboardRefreshVersion + localLeaderboardVersion}
+            onEditName={() => {
+              pendingAfterNameRef.current = null;
+              setNameModalMode(studentProfile ? 'edit' : 'start');
+              setNameModalTestTitle(undefined);
+              setNameModalError(null);
+              setNameModalOpen(true);
+            }}
+            onStartPractice={() => {
+              setActiveTab('mocks');
+              setSelectedBook(null);
+            }}
+            onRequireActivation={onRequireActivation}
+          />
+        )}
+
+        {/* TAB: BRANDED FREE MOCK TEST LINKS */}
+        {!recentTestActive && activeTab === 'free_links' && (
+          <ExternalMockLinksSection
+            links={externalMockLinks}
+            siteSettings={siteSettings}
+          />
+        )}
+
         {/* TAB 1: FULL MOCK TESTS OR BOOK LIBRARY OR SELECTED BOOK CHAPTERS */}
-        {(activeTab === 'library' || activeTab === 'mocks') && (
+        {!recentTestActive && (activeTab === 'library' || activeTab === 'mocks') && (
           <section className="space-y-5">
             {!selectedBook ? (
-              activeTab === 'mocks' ? (
+              <>
+              {/* Horizontal Admin-Managed Exam Category Bar */}
+              {enabledCategories.length > 0 && (
+                <div className="rounded-2xl border rkx-card p-3.5 sm:p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <LayoutGrid className="h-4 w-4 rkx-text-accent" />
+                      <span className="text-xs font-extrabold uppercase tracking-wider rkx-text-primary">
+                        Exam Categories
+                      </span>
+                      <span className="text-[11px] font-mono-tabular rkx-text-muted">
+                        ({activeExamLayout === 'vertical' ? 'Vertical View' : 'Horizontal View'})
+                      </span>
+                    </div>
+                    {onOpenCategoryPicker && (
+                      <button
+                        type="button"
+                        onClick={onOpenCategoryPicker}
+                        className="inline-flex items-center gap-1 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-[11px] font-bold rkx-text-accent shrink-0"
+                      >
+                        <Rows3 className="h-3 w-3" />
+                        Category Page
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+                    <button
+                      type="button"
+                      onClick={() => onSelectCategory?.(null)}
+                      className={`shrink-0 inline-flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs font-bold transition-all ${
+                        !selectedCategoryId
+                          ? 'rkx-cta-primary border-transparent shadow-[0_6px_18px_rgba(34,211,238,0.2)]'
+                          : 'rkx-border rkx-surface-2 rkx-text-primary hover:border-cyan-500/40'
+                      }`}
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                      All Exams
+                    </button>
+                    {enabledCategories.map((cat) => {
+                      const active = selectedCategoryId === cat.id;
+                      const catThumb = cat.logoUrl || cat.thumbnailUrl;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => onSelectCategory?.(cat.id)}
+                          className={`shrink-0 inline-flex items-center gap-2.5 rounded-2xl border pl-2 pr-3.5 py-1.5 text-xs font-bold transition-all ${
+                            active
+                              ? 'rkx-cta-primary border-transparent shadow-[0_6px_18px_rgba(34,211,238,0.2)]'
+                              : 'rkx-border rkx-surface-2 rkx-text-primary hover:border-cyan-500/40'
+                          }`}
+                        >
+                          <div className="h-7 w-7 rounded-lg overflow-hidden bg-black/20 border border-white/20 flex items-center justify-center shrink-0">
+                            {catThumb ? (
+                              <img src={catThumb} alt={cat.name} className="h-full w-full object-cover" />
+                            ) : (
+                              <span className="text-[10px] font-black">{cat.name.slice(0, 2).toUpperCase()}</span>
+                            )}
+                          </div>
+                          <span className="whitespace-nowrap">{cat.name}</span>
+                          <span className={`font-mono-tabular text-[10px] ${active ? 'opacity-90' : 'rkx-text-muted'}`}>
+                            {cat.bookIds.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Active Category Hero Banner & Exact Ordered Exams List (with Logos) */}
+              {activeCategory && (
+                <div className="space-y-4">
+                  <div className="relative rounded-[24px] border rkx-card overflow-hidden">
+                    {activeCategory.thumbnailUrl && (
+                      <img
+                        src={activeCategory.thumbnailUrl}
+                        alt={activeCategory.name}
+                        className="absolute inset-0 h-full w-full object-cover opacity-35"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/75 to-cyan-950/55" />
+                    <div className="relative p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-4 min-w-0">
+                        <div className="h-16 w-16 sm:h-20 sm:w-20 rounded-2xl border border-white/25 bg-black/50 backdrop-blur-sm overflow-hidden shrink-0 flex items-center justify-center shadow-lg">
+                          {activeCategory.logoUrl ? (
+                            <img
+                              src={activeCategory.logoUrl}
+                              alt={`${activeCategory.name} logo`}
+                              className="h-full w-full object-contain p-1.5"
+                            />
+                          ) : (
+                            <span className="font-display text-2xl font-black text-cyan-300">
+                              {activeCategory.name.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0 space-y-1">
+                          <span className="text-[11px] font-extrabold uppercase tracking-[0.18em] text-cyan-300">
+                            {activeCategory.layout === 'vertical' ? 'Vertical Exam List' : 'Horizontal Exam Grid'} · {activeCategoryBooks.length} {activeCategoryBooks.length === 1 ? 'Exam' : 'Exams'}
+                          </span>
+                          <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white leading-tight truncate">
+                            {activeCategory.name}
+                          </h2>
+                          {activeCategory.description && (
+                            <p className="text-xs sm:text-sm text-slate-200/85 max-w-2xl line-clamp-2">
+                              {activeCategory.description}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onSelectCategory?.(null)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 px-3.5 py-2 text-xs font-bold text-white backdrop-blur-sm"
+                        >
+                          <ArrowLeft className="h-3.5 w-3.5" />
+                          All Exams
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Direct Search inside Active Category */}
+                  <div className="rounded-2xl border rkx-card p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 flex-1 rounded-xl border rkx-border rkx-surface px-3.5 focus-within:border-cyan-500/60">
+                      <Search className="h-4 w-4 rkx-text-muted shrink-0" />
+                      <input
+                        type="text"
+                        value={activeTab === 'mocks' ? mockSearch : bookSearch}
+                        onChange={(e) =>
+                          activeTab === 'mocks' ? setMockSearch(e.target.value) : setBookSearch(e.target.value)
+                        }
+                        placeholder={`Search exams inside ${activeCategory.name}...`}
+                        className="w-full bg-transparent py-2.5 text-sm rkx-text-primary placeholder:opacity-50 focus:outline-none"
+                      />
+                    </div>
+                    <span className="text-xs font-mono-tabular font-bold rkx-text-brand-accent shrink-0">
+                      {filteredActiveCategoryBooks.length} Exams in {activeCategory.name}
+                    </span>
+                  </div>
+
+                  {loadingBooks || loadingBookDetail ? (
+                    <div className="rounded-[24px] border rkx-card p-12 flex flex-col items-center justify-center gap-3 rkx-text-muted">
+                      <Loader2 className="h-7 w-7 animate-spin rkx-text-accent" />
+                      <p className="text-sm">Loading {activeCategory.name} exams...</p>
+                    </div>
+                  ) : filteredActiveCategoryBooks.length === 0 ? (
+                    <div className="rounded-[24px] border rkx-card p-10 text-center space-y-2">
+                      <p className="text-sm font-semibold rkx-text-primary">
+                        No exams matched inside {activeCategory.name}.
+                      </p>
+                      <p className="text-xs rkx-text-muted">
+                        Admin Panel → Categories &amp; Thumbnails se is category mein real exams assign karein.
+                      </p>
+                    </div>
+                  ) : (
+                    <div
+                      className={
+                        activeExamLayout === 'vertical'
+                          ? 'flex flex-col gap-3'
+                          : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4'
+                      }
+                    >
+                      {filteredActiveCategoryBooks.map((bk) => {
+                        const { thumb, logo } = getBookVisuals(bk);
+                        const isVert = activeExamLayout === 'vertical';
+                        const displayName = bk.name.replace(
+                          /pareeksha\s*kendra|\bpareeksha\b|ankitprep|\bankit\s*prep\b|\bsph\b|bookofexams|silentprep|mockers|testbook/gi,
+                          siteSettings.brandName || 'RaavanKingX'
+                        );
+                        return (
+                          <button
+                            key={bk.id}
+                            type="button"
+                            onClick={() => openBook(bk.id)}
+                            className={`text-left rounded-2xl border rkx-card overflow-hidden hover:border-cyan-500/60 transition-all group ${
+                              isVert
+                                ? 'flex flex-col sm:flex-row items-stretch'
+                                : 'flex flex-col justify-between'
+                            }`}
+                          >
+                            {thumb ? (
+                              <div
+                                className={`relative overflow-hidden bg-gradient-to-br from-slate-900 to-cyan-950 shrink-0 ${
+                                  isVert ? 'h-32 sm:h-auto sm:w-48' : 'h-36 w-full'
+                                }`}
+                              >
+                                <img
+                                  src={thumb}
+                                  alt={displayName}
+                                  className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                />
+                                <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-transparent" />
+                                {logo && (
+                                  <img
+                                    src={logo}
+                                    alt={`${displayName} logo`}
+                                    className="absolute bottom-2.5 left-2.5 h-11 w-11 rounded-xl object-contain bg-black/60 p-1 border border-white/40 shadow-md"
+                                  />
+                                )}
+                              </div>
+                            ) : null}
+                            <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-3.5">
+                              <div className="flex items-start gap-3.5">
+                                {!thumb && (
+                                  <div className="h-12 w-12 sm:h-14 sm:w-14 rounded-2xl border rkx-border rkx-surface-2 overflow-hidden shrink-0 flex items-center justify-center shadow-sm">
+                                    {logo ? (
+                                      <img
+                                        src={logo}
+                                        alt={`${displayName} logo`}
+                                        className="h-full w-full object-contain p-1"
+                                      />
+                                    ) : (
+                                      <span className="font-display text-sm font-black rkx-text-accent">
+                                        {displayName.slice(0, 2).toUpperCase()}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-bold uppercase tracking-wider rkx-text-accent truncate">
+                                      {bk.subject || activeCategory.name}
+                                    </span>
+                                    <span className="font-mono-tabular text-[11px] font-bold rkx-text-brand-accent shrink-0">
+                                      {bk.chapters} {bk.isMockSeries || bk.id.startsWith('spidy-') || bk.id.startsWith('boe-') || bk.id.startsWith('tb-') ? 'Tests' : 'Ch'}
+                                    </span>
+                                  </div>
+                                  <h3 className="mt-1 font-display text-base font-bold rkx-text-primary group-hover:rkx-text-accent transition-colors leading-snug">
+                                    {displayName}
+                                  </h3>
+                                  <p className="mt-0.5 text-[10px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent">
+                                    {siteSettings.poweredByText}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="pt-3 border-t rkx-border flex items-center justify-between text-xs rkx-text-muted">
+                                <span className="font-mono-tabular">
+                                  {bk.questions > 0
+                                    ? `${bk.questions.toLocaleString()} Questions`
+                                    : `${bk.chapters} CBT Mock Papers`}
+                                </span>
+                                <span className="inline-flex items-center gap-1 font-semibold rkx-text-accent">
+                                  Open Exam
+                                  <ArrowRight className="h-3.5 w-3.5" />
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <ExternalMockLinksSection
+                    links={externalMockLinks}
+                    siteSettings={siteSettings}
+                    activeCategoryName={activeCategory.name}
+                    compact
+                  />
+                </div>
+              )}
+
+              {!activeCategory && activeTab === 'mocks' ? (
                 <>
                   <div className="rounded-2xl border rkx-card p-4 sm:p-5 space-y-4">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1848,51 +2614,90 @@ export function ExamPortal({
                   ) : filteredMockBooks.length === 0 ? (
                     <div className="rounded-[24px] border rkx-card p-10 text-center space-y-2">
                       <p className="text-sm font-semibold rkx-text-primary">No matching mock test series found.</p>
-                      <p className="text-xs rkx-text-muted">Try clearing your search or selecting &ldquo;All Series&rdquo;.</p>
+                      <p className="text-xs rkx-text-muted">Try clearing your search, choosing &ldquo;All Exams&rdquo;, or selecting &ldquo;All Series&rdquo;.</p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {filteredMockBooks.map((bk) => (
-                        <button
-                          key={bk.id}
-                          type="button"
-                          onClick={() => openBook(bk.id)}
-                          className="text-left rounded-2xl border rkx-card p-5 hover:border-cyan-500/50 transition-all flex flex-col justify-between gap-4 group"
-                        >
-                          <div>
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-bold uppercase tracking-wider rkx-text-accent">
-                                {classifyMockExamGroup(bk)}
-                              </span>
-                              <span className="font-mono-tabular text-[11px] font-bold rkx-text-brand-accent">
-                                {bk.chapters} {bk.chapters === 1 ? 'Mock Paper' : 'Mock Tests'}
-                              </span>
-                            </div>
-                            <h3 className="mt-2 font-display text-base font-bold rkx-text-primary group-hover:rkx-text-accent transition-colors leading-snug">
-                              {bk.name.replace(/ankitprep/gi, siteSettings.brandName || 'RaavanKingX')}
-                            </h3>
-                            <p className="mt-1 text-[10px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent">
-                              {siteSettings.poweredByText}
-                            </p>
-                          </div>
+                    <div
+                      className={
+                        activeExamLayout === 'vertical'
+                          ? 'flex flex-col gap-3.5'
+                          : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4'
+                      }
+                    >
+                      {filteredMockBooks.map((bk) => {
+                        const { thumb, logo } = getBookVisuals(bk);
+                        const isVert = activeExamLayout === 'vertical';
+                        return (
+                          <button
+                            key={bk.id}
+                            type="button"
+                            onClick={() => openBook(bk.id)}
+                            className={`text-left rounded-2xl border rkx-card overflow-hidden hover:border-cyan-500/50 transition-all group ${
+                              isVert ? 'flex flex-col sm:flex-row items-stretch' : 'flex flex-col justify-between'
+                            }`}
+                          >
+                            {(thumb || logo) && (
+                              <div
+                                className={`relative overflow-hidden bg-gradient-to-br from-slate-900 to-cyan-950 shrink-0 ${
+                                  isVert ? 'h-32 sm:h-auto sm:w-44' : 'h-36 w-full'
+                                }`}
+                              >
+                                {thumb ? (
+                                  <img
+                                    src={thumb}
+                                    alt={bk.name}
+                                    className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  />
+                                ) : (
+                                  <div className="h-full w-full flex items-center justify-center bg-gradient-to-br from-slate-900 via-slate-800 to-cyan-950" />
+                                )}
+                                <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+                                {logo && (
+                                  <img
+                                    src={logo}
+                                    alt={`${bk.name} logo`}
+                                    className="absolute bottom-2.5 left-2.5 h-10 w-10 rounded-xl object-cover border border-white/40 bg-black/50 shadow-md"
+                                  />
+                                )}
+                              </div>
+                            )}
+                            <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                              <div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-bold uppercase tracking-wider rkx-text-accent">
+                                    {classifyMockExamGroup(bk)}
+                                  </span>
+                                  <span className="font-mono-tabular text-[11px] font-bold rkx-text-brand-accent">
+                                    {bk.chapters} {bk.chapters === 1 ? 'Mock Paper' : 'Mock Tests'}
+                                  </span>
+                                </div>
+                                <h3 className="mt-2 font-display text-base font-bold rkx-text-primary group-hover:rkx-text-accent transition-colors leading-snug">
+                                  {bk.name.replace(/pareeksha\s*kendra|\bpareeksha\b|ankitprep|\bankit\s*prep\b|\bsph\b|bookofexams|silentprep|mockers|testbook/gi, siteSettings.brandName || 'RaavanKingX')}
+                                </h3>
+                                <p className="mt-1 text-[10px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent">
+                                  {siteSettings.poweredByText}
+                                </p>
+                              </div>
 
-                          <div className="pt-3 border-t rkx-border flex items-center justify-between text-xs rkx-text-muted">
-                            <span className="font-mono-tabular">
-                              {bk.questions > 0
-                                ? `~${bk.questions.toLocaleString()} Questions`
-                                : `${bk.chapters} Full CBT Tests`}
-                            </span>
-                            <span className="inline-flex items-center gap-1 font-semibold rkx-text-accent">
-                              Open Series
-                              <ArrowRight className="h-3.5 w-3.5" />
-                            </span>
-                          </div>
-                        </button>
-                      ))}
+                              <div className="pt-3 border-t rkx-border flex items-center justify-between text-xs rkx-text-muted">
+                                <span className="font-mono-tabular">
+                                  {bk.questions > 0
+                                    ? `~${bk.questions.toLocaleString()} Questions`
+                                    : `${bk.chapters} Full CBT Tests`}
+                                </span>
+                                <span className="inline-flex items-center gap-1 font-semibold rkx-text-accent">
+                                  Open Series
+                                  <ArrowRight className="h-3.5 w-3.5" />
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </>
-              ) : (
+              ) : !activeCategory ? (
               <>
                 <div className="rounded-2xl border rkx-card p-4 sm:p-5 space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1936,47 +2741,98 @@ export function ExamPortal({
                       {loadingBookDetail ? 'Loading book chapters...' : 'Loading book question bank...'}
                     </p>
                   </div>
+                ) : filteredBooks.length === 0 ? (
+                  <div className="rounded-[24px] border rkx-card p-10 text-center space-y-2">
+                    <p className="text-sm font-semibold rkx-text-primary">No matching books or series in this category.</p>
+                    <p className="text-xs rkx-text-muted">Select &ldquo;All Exams&rdquo; above to browse all books.</p>
+                  </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {filteredBooks.map((bk) => (
-                      <button
-                        key={bk.id}
-                        type="button"
-                        onClick={() => openBook(bk.id)}
-                        className="text-left rounded-2xl border rkx-card p-5 hover:border-cyan-500/50 transition-all flex flex-col justify-between gap-4 group"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-bold uppercase tracking-wider rkx-text-accent">
-                              {classifySubjectGroup(bk.subject, bk.name)}
-                            </span>
-                            <span className="font-mono-tabular text-[11px] font-semibold rkx-text-brand-accent">
-                              {bk.chapters} {bk.isMockSeries || bk.id.startsWith('spidy-') ? 'Mocks' : 'Ch'}
-                            </span>
-                          </div>
-                          <h3 className="mt-2 font-display text-base font-bold rkx-text-primary group-hover:rkx-text-accent transition-colors leading-snug">
-                            {bk.name.replace(/ankitprep/gi, siteSettings.brandName || 'RaavanKingX')}
-                          </h3>
-                          <p className="mt-1 text-[10px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent">
-                            {siteSettings.poweredByText}
-                          </p>
-                        </div>
+                  <div
+                    className={
+                      activeExamLayout === 'vertical'
+                        ? 'flex flex-col gap-3.5'
+                        : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4'
+                    }
+                  >
+                    {filteredBooks.map((bk) => {
+                      const { thumb, logo } = getBookVisuals(bk);
+                      const isVert = activeExamLayout === 'vertical';
+                      return (
+                        <button
+                          key={bk.id}
+                          type="button"
+                          onClick={() => openBook(bk.id)}
+                          className={`text-left rounded-2xl border rkx-card overflow-hidden hover:border-cyan-500/50 transition-all group ${
+                            isVert ? 'flex flex-col sm:flex-row items-stretch' : 'flex flex-col justify-between'
+                          }`}
+                        >
+                          {(thumb || logo) && (
+                            <div
+                              className={`relative overflow-hidden bg-gradient-to-br from-slate-900 to-cyan-950 shrink-0 ${
+                                isVert ? 'h-32 sm:h-auto sm:w-44' : 'h-36 w-full'
+                              }`}
+                            >
+                              {thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={bk.name}
+                                  className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                />
+                              ) : (
+                                <div className="h-full w-full flex items-center justify-center bg-gradient-to-br from-slate-900 via-slate-800 to-cyan-950" />
+                              )}
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+                              {logo && (
+                                <img
+                                  src={logo}
+                                  alt={`${bk.name} logo`}
+                                  className="absolute bottom-2.5 left-2.5 h-10 w-10 rounded-xl object-cover border border-white/40 bg-black/50 shadow-md"
+                                />
+                              )}
+                            </div>
+                          )}
+                          <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider rkx-text-accent">
+                                  {classifySubjectGroup(bk.subject, bk.name)}
+                                </span>
+                                <span className="font-mono-tabular text-[11px] font-semibold rkx-text-brand-accent">
+                                  {bk.chapters} {bk.isMockSeries || bk.id.startsWith('spidy-') || bk.id.startsWith('boe-') || bk.id.startsWith('tb-') ? 'Mocks' : 'Ch'}
+                                </span>
+                              </div>
+                              <h3 className="mt-2 font-display text-base font-bold rkx-text-primary group-hover:rkx-text-accent transition-colors leading-snug">
+                                {bk.name.replace(/pareeksha\s*kendra|\bpareeksha\b|ankitprep|\bankit\s*prep\b|\bsph\b|bookofexams|silentprep|mockers|testbook/gi, siteSettings.brandName || 'RaavanKingX')}
+                              </h3>
+                              <p className="mt-1 text-[10px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent">
+                                {siteSettings.poweredByText}
+                              </p>
+                            </div>
 
-                        <div className="pt-3 border-t rkx-border flex items-center justify-between text-xs rkx-text-muted">
-                          <span className="font-mono-tabular">
-                            {bk.questions > 0 ? `${bk.questions.toLocaleString()} Questions` : `${bk.chapters} Mock Papers`}
-                          </span>
-                          <span className="inline-flex items-center gap-1 font-semibold rkx-text-accent">
-                            Open {bk.isMockSeries || bk.id.startsWith('spidy-') ? 'Series' : 'Book'}
-                            <ArrowRight className="h-3.5 w-3.5" />
-                          </span>
-                        </div>
-                      </button>
-                    ))}
+                            <div className="pt-3 border-t rkx-border flex items-center justify-between text-xs rkx-text-muted">
+                              <span className="font-mono-tabular">
+                                {bk.questions > 0 ? `${bk.questions.toLocaleString()} Questions` : `${bk.chapters} Mock Papers`}
+                              </span>
+                              <span className="inline-flex items-center gap-1 font-semibold rkx-text-accent">
+                                Open {bk.isMockSeries || bk.id.startsWith('spidy-') || bk.id.startsWith('boe-') || bk.id.startsWith('tb-') ? 'Series' : 'Book'}
+                                <ArrowRight className="h-3.5 w-3.5" />
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </>
-              )
+              ) : null}
+
+              <AdSenseSlot
+                placementId="in_feed"
+                siteSettings={siteSettings}
+                isActiveMock={Boolean(activeTest && !submitted) || Boolean(activeHtmlMock)}
+              />
+            </>
             ) : (
               /* Chapters & Sets Picker inside Selected Book */
               <div className="space-y-5">
@@ -1994,7 +2850,14 @@ export function ExamPortal({
                       {activeTab === 'mocks' ? 'All Mock Series' : 'All Books'}
                     </button>
                     <span className="text-xs font-mono-tabular rkx-text-brand-accent font-semibold">
-                      {selectedBook.chapters.length} {selectedBook.bookId.startsWith('spidy-') ? 'Mock Tests' : 'Chapters'} ·{' '}
+                      {selectedBook.chapters.length}{' '}
+                      {selectedBook.bookId.startsWith('spidy-') ||
+                      selectedBook.bookId.startsWith('boe-') ||
+                      selectedBook.bookId.startsWith('tb-') ||
+                      selectedBook.bookId.startsWith('ankit-')
+                        ? 'Mock Tests'
+                        : 'Chapters'}{' '}
+                      ·{' '}
                       {selectedBook.totalQuestions > 0
                         ? `${selectedBook.totalQuestions.toLocaleString()} Questions`
                         : 'Select any mock test below'}
@@ -2002,7 +2865,7 @@ export function ExamPortal({
                   </div>
 
                   <h2 className="font-display text-xl sm:text-2xl font-bold rkx-text-primary">
-                    {selectedBook.bookName.replace(/ankitprep/gi, siteSettings.brandName || 'RaavanKingX')}
+                    {selectedBook.bookName.replace(/pareeksha\s*kendra|\bpareeksha\b|ankitprep|\bankit\s*prep\b|\bsph\b|bookofexams|silentprep|mockers|testbook/gi, siteSettings.brandName || 'RaavanKingX')}
                   </h2>
                   <p className="text-[11px] font-extrabold uppercase tracking-[0.14em] rkx-text-brand-accent -mt-2">
                     {siteSettings.poweredByText}
@@ -2022,6 +2885,8 @@ export function ExamPortal({
 
                   {!selectedBook.bookId.startsWith('spidy-') &&
                     !selectedBook.bookId.startsWith('ankit-') &&
+                    !selectedBook.bookId.startsWith('boe-') &&
+                    !selectedBook.bookId.startsWith('tb-') &&
                     selectedBook.totalQuestions > 0 && (
                       <button
                         type="button"
@@ -2103,6 +2968,8 @@ export function ExamPortal({
                           chosenChapter.questionsCount <= 500 &&
                           (selectedBook.bookId.startsWith('spidy-') ||
                             selectedBook.bookId.startsWith('ankit-') ||
+                            selectedBook.bookId.startsWith('boe-') ||
+                            selectedBook.bookId.startsWith('tb-') ||
                             selectedBook.bookId.startsWith('custom-')) && (
                             <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                               <div>
@@ -2212,43 +3079,59 @@ export function ExamPortal({
                     <input
                       type="text"
                       value={chapterSearch}
-                      onChange={(e) => setChapterSearch(e.target.value)}
+                      onChange={(e) => {
+                        setChapterSearch(e.target.value);
+                        setChapterVisibleLimit(150);
+                      }}
                       placeholder="Filter chapters or mock tests..."
                       className="w-full bg-transparent py-3 text-sm rkx-text-primary placeholder:opacity-50 focus:outline-none"
                     />
                   </div>
 
-                  <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
-                    {selectedBook.chapters
-                      .filter((c) => {
-                        const q = chapterSearch.trim().toLowerCase();
-                        if (!q) return true;
-                        const both = `${readText(c.chapterName, 'en')} ${readText(c.chapterName, 'hi')}`.toLowerCase();
-                        return both.includes(q);
-                      })
-                      .map((ch) => (
-                        <button
-                          key={ch.chapterId}
-                          type="button"
-                          onClick={() => void handleSelectChapter(ch)}
-                          className="w-full text-left rounded-2xl border rkx-border rkx-surface hover:border-cyan-500/50 px-4 py-3.5 flex items-center justify-between gap-3 transition-colors"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold rkx-text-primary truncate">
-                              {readText(ch.chapterName, lang)}
-                            </p>
-                            <p className="text-xs rkx-text-muted mt-0.5 font-mono-tabular">
-                              {ch.questionsCount > 0
-                                ? `${ch.questionsCount} Questions · ${Math.max(1, Math.ceil(ch.questionsCount / 25))} Sets`
-                                : 'Full Mock Paper · Click to open'}
-                            </p>
-                          </div>
-                          <span className="rounded-xl rkx-surface-2 px-3 py-1.5 text-xs font-bold rkx-text-accent shrink-0">
-                            Select →
-                          </span>
-                        </button>
-                      ))}
-                  </div>
+                  {(() => {
+                    const matchedChapters = selectedBook.chapters.filter((c) => {
+                      const q = chapterSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      const both = `${readText(c.chapterName, 'en')} ${readText(c.chapterName, 'hi')}`.toLowerCase();
+                      return both.includes(q);
+                    });
+                    const visibleChapters = matchedChapters.slice(0, chapterVisibleLimit);
+                    return (
+                      <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+                        {visibleChapters.map((ch) => (
+                          <button
+                            key={ch.chapterId}
+                            type="button"
+                            onClick={() => void handleSelectChapter(ch)}
+                            className="w-full text-left rounded-2xl border rkx-border rkx-surface hover:border-cyan-500/50 px-4 py-3.5 flex items-center justify-between gap-3 transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold rkx-text-primary truncate">
+                                {readText(ch.chapterName, lang)}
+                              </p>
+                              <p className="text-xs rkx-text-muted mt-0.5 font-mono-tabular">
+                                {ch.questionsCount > 0
+                                  ? `${ch.questionsCount} Questions · ${Math.max(1, Math.ceil(ch.questionsCount / 25))} Sets`
+                                  : 'Full Mock Paper · Click to open'}
+                              </p>
+                            </div>
+                            <span className="rounded-xl rkx-surface-2 px-3 py-1.5 text-xs font-bold rkx-text-accent shrink-0">
+                              Select →
+                            </span>
+                          </button>
+                        ))}
+                        {matchedChapters.length > visibleChapters.length && (
+                          <button
+                            type="button"
+                            onClick={() => setChapterVisibleLimit((v) => v + 200)}
+                            className="w-full rounded-2xl border border-cyan-500/40 rkx-surface-2 py-3 text-xs font-bold rkx-text-accent hover:opacity-90"
+                          >
+                            Load More ({visibleChapters.length} / {matchedChapters.length} shown)
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -2625,52 +3508,70 @@ export function ExamPortal({
           </section>
         )}
 
-        {/* TAB 4: QUICK REVISION STUDY NOTES */}
+        {/* TAB 4: STUDY NOTES */}
         {activeTab === 'notes' && (
           <section className="space-y-5">
-            {!selectedNoteBook ? (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {[...customNoteBooks, ...STUDY_BOOKS].map((book) => (
-                  <div
-                    key={book.id}
-                    className="rounded-[24px] border rkx-card overflow-hidden flex flex-col justify-between hover:border-cyan-500/40 transition-colors"
-                  >
-                    <div>
-                      <img
-                        src={book.coverImage}
-                        alt={book.title}
-                        className="h-44 w-full object-cover"
-                      />
-                      <div className="p-5">
-                        <span className="text-xs font-bold rkx-text-accent">{book.category}</span>
-                        <h3 className="mt-1.5 font-display text-lg font-bold rkx-text-primary">
-                          {book.title}
-                        </h3>
-                        <p className="mt-1.5 text-xs rkx-text-muted leading-relaxed">
-                          {book.subtitle}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="px-5 pb-5 pt-3 border-t rkx-border flex items-center justify-between">
-                      <span className="text-xs rkx-text-muted font-mono-tabular">
-                        {book.chaptersCount} Chapters
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedNoteBook(book);
-                          setActiveNoteChapIdx(0);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl rkx-cta-primary px-4 py-2 text-xs font-bold"
-                      >
-                        <BookOpen className="h-3.5 w-3.5" />
-                        Read Notes
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
+            {/* Two Clearly Separated Library Sections */}
+            <div className="rounded-2xl border rkx-card p-2 sm:p-2.5 flex flex-col sm:flex-row gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setNotesSubTab('ncert');
+                }}
+                className={`flex-1 rounded-xl px-4 py-3 text-left transition-all border flex items-center gap-3 ${
+                  notesSubTab === 'ncert'
+                    ? 'border-cyan-500 bg-cyan-500/15 rkx-text-primary shadow-sm'
+                    : 'border-transparent rkx-surface rkx-text-muted hover:border-cyan-500/30 hover:rkx-text-primary'
+                }`}
+              >
+                <span
+                  className={`h-10 w-10 shrink-0 rounded-xl inline-flex items-center justify-center ${
+                    notesSubTab === 'ncert' ? 'bg-cyan-500 text-white' : 'bg-cyan-500/10 text-cyan-500'
+                  }`}
+                >
+                  <BookOpen className="h-5 w-5" />
+                </span>
+                <span className="min-w-0">
+                  <span className="block font-display text-sm font-extrabold leading-tight">
+                    Class 1–12 Textbooks
+                  </span>
+                  <span className="block text-[11px] rkx-text-muted truncate mt-0.5">
+                    NCERT PDF Books · Chapter-wise Reader &amp; Download
+                  </span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedNoteBook(null);
+                  setNotesSubTab('rkx_books');
+                }}
+                className={`flex-1 rounded-xl px-4 py-3 text-left transition-all border flex items-center gap-3 ${
+                  notesSubTab === 'rkx_books'
+                    ? 'border-amber-500 bg-amber-500/15 rkx-text-primary shadow-sm'
+                    : 'border-transparent rkx-surface rkx-text-muted hover:border-amber-500/30 hover:rkx-text-primary'
+                }`}
+              >
+                <span
+                  className={`h-10 w-10 shrink-0 rounded-xl inline-flex items-center justify-center ${
+                    notesSubTab === 'rkx_books' ? 'bg-amber-500 text-slate-950' : 'bg-amber-500/15 text-amber-500'
+                  }`}
+                >
+                  <Flame className="h-5 w-5" />
+                </span>
+                <span className="min-w-0">
+                  <span className="block font-display text-sm font-extrabold leading-tight">
+                    {siteSettings.brandName || 'RaavanKingX'} Books &amp; PYQs
+                  </span>
+                  <span className="block text-[11px] rkx-text-muted truncate mt-0.5">
+                    200 Digital Books · 39 Yrs NEET · 48 Yrs JEE · Rankers Quizzes
+                  </span>
+                </span>
+              </button>
+            </div>
+
+            {selectedNoteBook ? (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-4 rounded-[24px] border rkx-card p-5 space-y-3 h-fit">
                   <button
@@ -2679,7 +3580,7 @@ export function ExamPortal({
                     className="inline-flex items-center gap-1.5 text-xs font-semibold rkx-text-accent"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
-                    Back to Notes
+                    Back to Study Notes
                   </button>
                   <h3 className="font-display text-lg font-bold rkx-text-primary">
                     {selectedNoteBook.title}
@@ -2728,9 +3629,76 @@ export function ExamPortal({
                   </div>
                 </div>
               </div>
+            ) : notesSubTab === 'rkx_books' ? (
+              <RkxBooksSection
+                deviceId={deviceId}
+                brandName={siteSettings.brandName || 'RaavanKingX'}
+                onRequireActivation={onRequireActivation}
+                onEnsureStudentName={ensureStudentName}
+                onAttemptSubmitted={(payload: RecentTestAttemptPayload) => submitLeaderboardAttempt(payload)}
+              />
+            ) : (
+              <div className="space-y-5">
+                {customNoteBooks.length > 0 && (
+                  <div className="space-y-3">
+                    <p className="text-xs font-bold uppercase tracking-wider rkx-text-brand-accent">
+                      Admin Featured Study Guides
+                    </p>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      {customNoteBooks.map((book) => (
+                        <div
+                          key={book.id}
+                          className="rounded-2xl border rkx-card overflow-hidden flex flex-col justify-between hover:border-cyan-500/40 transition-colors"
+                        >
+                          <div className="p-4">
+                            <span className="text-xs font-bold rkx-text-accent">{book.category}</span>
+                            <h3 className="mt-1 font-display text-base font-bold rkx-text-primary">
+                              {book.title}
+                            </h3>
+                            <p className="mt-1 text-xs rkx-text-muted line-clamp-2">{book.subtitle}</p>
+                          </div>
+                          <div className="px-4 pb-4 pt-2 border-t rkx-border flex items-center justify-between">
+                            <span className="text-xs rkx-text-muted font-mono-tabular">
+                              {book.chaptersCount} Chapters
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedNoteBook(book);
+                                setActiveNoteChapIdx(0);
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-xl rkx-cta-primary px-3.5 py-1.5 text-xs font-bold"
+                            >
+                              <BookOpen className="h-3.5 w-3.5" />
+                              Read
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <NcertBooksSection
+                  deviceId={deviceId}
+                  onRequireActivation={onRequireActivation}
+                />
+              </div>
             )}
+
+            <AdSenseSlot
+              placementId="notes_reader"
+              siteSettings={siteSettings}
+              isActiveMock={Boolean(activeTest && !submitted) || Boolean(activeHtmlMock)}
+            />
           </section>
         )}
+
+        <AdSenseSlot
+          placementId="footer_banner"
+          siteSettings={siteSettings}
+          isActiveMock={Boolean(activeTest && !submitted) || Boolean(activeHtmlMock)}
+        />
       </main>
 
       {/* Bold Centered Powered By + Compact Logo Footer */}
@@ -2768,6 +3736,22 @@ export function ExamPortal({
           setSelectedBook(null);
           setChosenChapter(null);
         }}
+      />
+
+      <StudentNameModal
+        open={nameModalOpen}
+        mode={nameModalMode}
+        initialName={studentProfile?.displayName || cachedStudentName}
+        brandName={siteSettings.brandName}
+        pendingTestTitle={nameModalTestTitle}
+        saving={nameModalSaving}
+        error={nameModalError}
+        onCancel={() => {
+          pendingAfterNameRef.current = null;
+          setNameModalOpen(false);
+          setNameModalTestTitle(undefined);
+        }}
+        onSave={handleSaveStudentName}
       />
     </div>
   );

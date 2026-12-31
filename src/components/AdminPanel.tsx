@@ -13,6 +13,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   Activity,
@@ -66,13 +67,18 @@ import {
   signOutAdmin,
 } from '../lib/firebase';
 import { DEFAULT_LOGO_URL, handleBannerError, handleLogoError } from '../lib/url';
+import { mergeExternalLinksWithCatalog } from '../data/verifiedFreeLinks';
 import type {
   AccessKeyRecord,
+  AdminAnnouncementItem,
   AdminMemberRecord,
   AdminStats,
   AroLinksLinkItem,
+  BackgroundVoiceSettings,
   BlockedDeviceRecord,
+  CategorySettings,
   CustomBookRecord,
+  ExternalMockLinkItem,
   HomeBannerSlide,
   IntegrationStatus,
   KeyActivationRecord,
@@ -81,6 +87,8 @@ import type {
   KeySettings,
   LiveVisitorRecord,
   PortalBroadcastPayload,
+  SecurityShieldConfig,
+  ShieldTelemetrySnapshot,
   SiteFontFamily,
   SiteLoadingAnimation,
   SiteSettings,
@@ -88,8 +96,15 @@ import type {
   SiteThemeMode,
   SocialGateChannel,
 } from '../types/raavankingx';
+import { AdminAdsTab } from './AdminAdsTab';
+import { AdminAnalyticsTab } from './AdminAnalyticsTab';
+import { AdminAnnouncementsTab } from './AdminAnnouncementsTab';
+import { AdminBackupTab, type BackupPushStep } from './AdminBackupTab';
+import { AdminCategoriesTab, type CategoryCatalogBook } from './AdminCategoriesTab';
 import { AdminContentTab, type CatalogBookSummary, type HtmlMockImportPayload } from './AdminContentTab';
+import { AdminExternalLinksTab } from './AdminExternalLinksTab';
 import { AdminSecurityTab } from './AdminSecurityTab';
+import { DEFAULT_AD_PLACEMENTS, DEFAULT_ADSENSE_CLIENT_ID, isValidAdClientId } from './AdSenseSlot';
 import { BrandMark } from './BrandMark';
 import { TelegramGateModal } from './TelegramGateModal';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -108,12 +123,18 @@ interface AdminPanelProps {
 
 type AdminTab =
   | 'overview'
+  | 'analytics'
+  | 'announcements'
   | 'branding'
+  | 'ads'
   | 'keys'
   | 'arolinks'
   | 'free_access'
   | 'content'
+  | 'categories'
+  | 'free_links'
   | 'security'
+  | 'backup'
   | 'history';
 type KeyFilter = 'all' | 'active' | 'unused' | 'expired' | 'revoked';
 
@@ -181,7 +202,7 @@ function readBlobAsDataUrl(blob: Blob): Promise<string> {
 
 async function compressImageForGlobalStore(
   file: Blob,
-  kind: 'logo' | 'loading_logo' | 'activation_photo' | 'owner_photo' | 'banner' | 'announcement'
+  kind: 'logo' | 'loading_logo' | 'activation_photo' | 'owner_photo' | 'banner' | 'announcement' | 'asset'
 ): Promise<string> {
   const mime = (file.type || 'image/png').toLowerCase();
   if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(mime)) {
@@ -314,6 +335,7 @@ export function AdminPanel({
   const [blockedDevices, setBlockedDevices] = useState<BlockedDeviceRecord[]>([]);
   const [adminMembers, setAdminMembers] = useState<AdminMemberRecord[]>([]);
   const [bootstrapEmails, setBootstrapEmails] = useState<string[]>(['adarshshuklaa1000@gmail.com']);
+  const [shieldData, setShieldData] = useState<ShieldTelemetrySnapshot | null>(null);
   const [liveBroadcast, setLiveBroadcast] = useState<PortalBroadcastPayload | null>(null);
   const [broadcastMsg, setBroadcastMsg] = useState('');
   const [broadcastStyle, setBroadcastStyle] = useState<'info' | 'urgent' | 'gold'>('info');
@@ -323,6 +345,7 @@ export function AdminPanel({
 
   const [loadingData, setLoadingData] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pushProgress, setPushProgress] = useState<BackupPushStep[]>([]);
   const [uploadingKind, setUploadingKind] = useState<
     'logo' | 'loading_logo' | 'activation_photo' | 'owner_photo' | 'banner' | 'announcement' | null
   >(null);
@@ -338,11 +361,23 @@ export function AdminPanel({
   const bannerFileRef = useRef<HTMLInputElement | null>(null);
   const announcementFileRef = useRef<HTMLInputElement | null>(null);
 
-  // AroLinks API URL + Token (stored strictly on server)
+  // AroLinks API URL + Token (stored on server + admin-only Firestore Cloud Vault)
   const [apiUrlInput, setApiUrlInput] = useState('');
   const [apiTokenInput, setApiTokenInput] = useState('');
   const [hasSavedToken, setHasSavedToken] = useState(false);
   const [tokenPreview, setTokenPreview] = useState('');
+  const [vaultStatus, setVaultStatus] = useState<'checking' | 'synced' | 'missing' | 'restoring' | 'error'>('checking');
+  const [vaultApiUrl, setVaultApiUrl] = useState('');
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [copiedSecretName, setCopiedSecretName] = useState<string | null>(null);
+  const [categorySettings, setCategorySettings] = useState<CategorySettings>({
+    gateEnabled: false,
+    pickerLayout: 'horizontal',
+    defaultExamLayout: 'horizontal',
+    categories: [],
+    bookMetaOverrides: {},
+  });
+  const [externalLinks, setExternalLinks] = useState<ExternalMockLinkItem[]>([]);
 
   // Advanced Key Manager state
   const [manualDays, setManualDays] = useState(7);
@@ -449,9 +484,14 @@ export function AdminPanel({
         // Fallback smoothly to overview.arolinksLinks if Firestore rules restrict list
       }
 
-      const [overview, teamRes] = await Promise.all([
+      const [overview, teamRes, categoriesRes, extLinksRes, vaultSnap, fsCatSnap, fsExtSnap] = await Promise.all([
         adminFetch('/api/admin/overview'),
         adminFetch('/api/admin/team').catch(() => null),
+        adminFetch('/api/admin/categories').catch(() => null),
+        adminFetch('/api/admin/external-links').catch(() => null),
+        getDoc(doc(db, 'arolinksSettings', 'main')).catch(() => null),
+        getDoc(doc(db, 'categorySettings', 'main')).catch(() => null),
+        getDocs(query(collection(db, 'externalMockLinks'), limit(100))).catch(() => null),
       ]);
 
       setStats(overview.stats);
@@ -478,10 +518,84 @@ export function AdminPanel({
         : [];
       setLinks(firestoreLinks.length > 0 ? firestoreLinks : serverLinks);
 
-      if (overview.arolinksCredentials) {
-        setApiUrlInput(overview.arolinksCredentials.apiUrl || '');
-        setHasSavedToken(Boolean(overview.arolinksCredentials.hasToken));
-        setTokenPreview(overview.arolinksCredentials.tokenPreview || '');
+      if (fsCatSnap?.exists()) {
+        const fc = fsCatSnap.data();
+        setCategorySettings({
+          gateEnabled: Boolean(fc.gateEnabled),
+          pickerLayout: fc.pickerLayout === 'vertical' ? 'vertical' : 'horizontal',
+          defaultExamLayout: fc.defaultExamLayout === 'vertical' ? 'vertical' : 'horizontal',
+          categories: Array.isArray(fc.categories) ? fc.categories : [],
+          bookMetaOverrides:
+            fc.bookMetaOverrides && typeof fc.bookMetaOverrides === 'object' ? fc.bookMetaOverrides : {},
+        });
+      } else if (categoriesRes?.categorySettings) {
+        setCategorySettings(categoriesRes.categorySettings as CategorySettings);
+      }
+
+      const serverExtLinks: ExternalMockLinkItem[] = Array.isArray(extLinksRes?.links)
+        ? (extLinksRes.links as ExternalMockLinkItem[])
+        : [];
+      const fsExtLinks: ExternalMockLinkItem[] =
+        fsExtSnap && !fsExtSnap.empty
+          ? fsExtSnap.docs.map((d) => {
+              const raw = d.data();
+              return {
+                id: d.id,
+                title: String(raw.title || 'Free Mock Test'),
+                category: String(raw.category || 'General'),
+                description: String(raw.description || ''),
+                url: String(raw.url || ''),
+                logoUrl: String(raw.logoUrl || ''),
+                thumbnailUrl: String(raw.thumbnailUrl || ''),
+                badgeText: String(raw.badgeText || 'FREE'),
+                layoutOrder: Number(raw.layoutOrder || 0),
+                enabled: Boolean(raw.enabled),
+              };
+            })
+          : [];
+      setExternalLinks(mergeExternalLinksWithCatalog(fsExtLinks, serverExtLinks));
+
+      const serverUrl = overview.arolinksCredentials?.apiUrl || '';
+      const serverHasToken = Boolean(overview.arolinksCredentials?.hasToken);
+      const serverPreview = overview.arolinksCredentials?.tokenPreview || '';
+      const tokenDecryptFailed = Boolean(overview.integration?.tokenDecryptFailed);
+      setApiUrlInput(serverUrl);
+      setHasSavedToken(serverHasToken);
+      setTokenPreview(serverPreview);
+
+      const vaultData = vaultSnap?.exists() ? vaultSnap.data() : null;
+      const vUrl = typeof vaultData?.apiUrl === 'string' ? vaultData.apiUrl.trim() : '';
+      const vToken = typeof vaultData?.apiToken === 'string' ? vaultData.apiToken.trim() : '';
+      setVaultApiUrl(vUrl);
+      setVaultError(null);
+
+      if (vUrl && vToken) {
+        if (!serverHasToken || !serverUrl || tokenDecryptFailed) {
+          setVaultStatus('restoring');
+          try {
+            const restored = await adminFetch('/api/admin/arolinks/credentials', {
+              method: 'POST',
+              body: JSON.stringify({ apiUrl: vUrl, apiToken: vToken, autoRestore: true }),
+            });
+            setApiUrlInput(vUrl);
+            setHasSavedToken(Boolean(restored.arolinksCredentials?.hasToken));
+            setTokenPreview(restored.arolinksCredentials?.tokenPreview || '');
+            setIntegration(restored.integration || overview.integration || null);
+            setVaultStatus('synced');
+            setNotice('AroLinks API URL & Token auto-restored from Cloud Vault after server restart.');
+          } catch (restoreErr) {
+            setVaultStatus('error');
+            setVaultError(
+              restoreErr instanceof Error ? restoreErr.message : 'Auto-restore from Cloud Vault failed.'
+            );
+          }
+        } else {
+          setVaultStatus('synced');
+        }
+      } else if (overview.integration?.arolinksSource === 'env') {
+        setVaultStatus('synced');
+      } else {
+        setVaultStatus('missing');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load admin workspace';
@@ -545,7 +659,7 @@ export function AdminPanel({
 
   async function persistImageGlobally(
     dataUrl: string,
-    kind: 'logo' | 'loading_logo' | 'activation_photo' | 'owner_photo' | 'banner' | 'announcement'
+    kind: 'logo' | 'loading_logo' | 'activation_photo' | 'owner_photo' | 'banner' | 'announcement' | 'asset'
   ): Promise<string> {
     if (!user) throw new Error('Admin sign-in is required to upload images.');
     const normalizedInput = dataUrl.trim().replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,');
@@ -575,6 +689,7 @@ export function AdminPanel({
       // continue to Firestore upload fallback
     }
 
+    let cloudErr = '';
     try {
       await setDoc(doc(db, 'publicAssets', assetId), {
         kind,
@@ -584,11 +699,32 @@ export function AdminPanel({
         updatedBy: user.uid,
       });
       return `/api/media/${assetId}`;
-    } catch {
+    } catch (firstErr) {
+      try {
+        await user.getIdToken(true);
+        await setDoc(doc(db, 'publicAssets', assetId), {
+          kind,
+          mimeType,
+          dataBase64,
+          updatedAt: serverTimestamp(),
+          updatedBy: user.uid,
+        });
+        return `/api/media/${assetId}`;
+      } catch (retryErr) {
+        cloudErr =
+          retryErr instanceof Error
+            ? retryErr.message
+            : firstErr instanceof Error
+              ? firstErr.message
+              : 'Cloud Firestore write failed';
+      }
       if (serverMediaUrl) {
+        setErrorMsg(
+          `Photo uploaded to server only — Cloud Firestore backup failed (${cloudErr}). It may disappear after restart. Retry or download Photos + AroLinks Pack in Backup & Push All.`
+        );
         return serverMediaUrl;
       }
-      throw new Error('Could not upload image to cloud or server storage.');
+      throw new Error(`Could not upload image to cloud or server storage (${cloudErr}).`);
     }
   }
 
@@ -738,6 +874,35 @@ export function AdminPanel({
         return isRuleSafeUrlOrEmpty(normalized, 300) ? normalized : '';
       };
 
+      const rawAdClient = typeof target.adsenseClientId === 'string' ? target.adsenseClientId.trim() : DEFAULT_ADSENSE_CLIENT_ID;
+      const cleanAdClient = rawAdClient === '' ? '' : isValidAdClientId(rawAdClient) ? rawAdClient : DEFAULT_ADSENSE_CLIENT_ID;
+      const cleanAdsTxt = (
+        typeof target.adsTxtContent === 'string'
+          ? target.adsTxtContent
+          : cleanAdClient
+            ? `google.com, ${cleanAdClient.replace(/^ca-/, '')}, DIRECT, f08c47fec0942fa0`
+            : ''
+      )
+        .replace(/[<>]/g, '')
+        .slice(0, 2000);
+      const rawPlacements = Array.isArray(target.adsPlacements) ? target.adsPlacements : DEFAULT_AD_PLACEMENTS;
+      const cleanPlacements = DEFAULT_AD_PLACEMENTS.map((def) => {
+        const match = rawPlacements.find((p) => p?.id === def.id);
+        const slotNum = (match?.slotId || '').replace(/\D+/g, '').slice(0, 24);
+        const fmt =
+          match?.format === 'horizontal' || match?.format === 'rectangle' || match?.format === 'fluid'
+            ? match.format
+            : def.format;
+        return {
+          id: def.id,
+          label: (match?.label || def.label).trim().slice(0, 80) || def.label,
+          enabled: match ? Boolean(match.enabled) : def.enabled,
+          slotId: /^\d{6,24}$/.test(slotNum) ? slotNum : '',
+          format: fmt,
+          responsive: match ? match.responsive !== false : true,
+        };
+      });
+
       const sanitizedTarget: SiteSettings = {
         ...target,
         brandName: (target.brandName.trim() || 'RaavanKingX').slice(0, 60),
@@ -788,6 +953,14 @@ export function AdminPanel({
         ownerRole: (target.ownerRole || 'Founder & Lead Developer').trim().slice(0, 80),
         ownerBio: (target.ownerBio || '').trim().slice(0, 240),
         ownerPhotoUrl: migratedOwnerPhotoUrl.slice(0, 500),
+        adsenseEnabled: target.adsenseEnabled !== false,
+        adsenseClientId: cleanAdClient,
+        adsAutoAdsEnabled: target.adsAutoAdsEnabled !== false,
+        adsTestMode: Boolean(target.adsTestMode),
+        adsHideDuringMock: target.adsHideDuringMock !== false,
+        adsHideInAdmin: target.adsHideInAdmin !== false,
+        adsTxtContent: cleanAdsTxt,
+        adsPlacements: cleanPlacements,
       };
 
       const payload = {
@@ -835,31 +1008,19 @@ export function AdminPanel({
         ownerRole: sanitizedTarget.ownerRole,
         ownerBio: sanitizedTarget.ownerBio,
         ownerPhotoUrl: sanitizedTarget.ownerPhotoUrl,
+        adsenseEnabled: sanitizedTarget.adsenseEnabled,
+        adsenseClientId: sanitizedTarget.adsenseClientId,
+        adsAutoAdsEnabled: sanitizedTarget.adsAutoAdsEnabled,
+        adsTestMode: sanitizedTarget.adsTestMode,
+        adsHideDuringMock: sanitizedTarget.adsHideDuringMock,
+        adsHideInAdmin: sanitizedTarget.adsHideInAdmin,
+        adsTxtContent: sanitizedTarget.adsTxtContent,
+        adsPlacements: sanitizedTarget.adsPlacements,
         updatedAt: serverTimestamp(),
         updatedBy: user.uid,
       };
       await syncAllToServer(sanitizedTarget, localKey, links);
-      let firestoreWarn: string | null = null;
-      try {
-        await setDoc(doc(db, 'siteSettings', 'main'), payload);
-      } catch (firstErr) {
-        try {
-          await user.getIdToken(true);
-          await setDoc(doc(db, 'siteSettings', 'main'), {
-            ...payload,
-            updatedAt: serverTimestamp(),
-            updatedBy: user.uid,
-          });
-        } catch (retryErr) {
-          firestoreWarn =
-            retryErr instanceof Error
-              ? retryErr.message
-              : firstErr instanceof Error
-                ? firstErr.message
-                : 'Cloud mirror sync skipped';
-          console.warn('Firestore siteSettings mirror write warning:', firestoreWarn);
-        }
-      }
+      const saveResult = await writeSiteSettingsToFirestore(payload, user.uid);
       try {
         localStorage.setItem(
           'rkx_boot_cache_v1',
@@ -877,9 +1038,16 @@ export function AdminPanel({
       }
       dirtySiteRef.current = false;
       setLocalSiteState(sanitizedTarget);
-      setNotice(
-        successText || 'All settings pushed live across all connected visitors and devices!'
-      );
+      if (!saveResult.ok) {
+        const cleanWarn = (saveResult.detail || 'Cloud mirror sync failed').replace(/\.+$/, '');
+        const emailHint = user.email ? ` (signed in as ${user.email})` : '';
+        setNotice(null);
+        setErrorMsg(`Saved on server, but Cloud Firestore sync issue: ${cleanWarn}${emailHint}.`);
+      } else {
+        setNotice(
+          successText || 'All settings pushed live across server, Cloud Firestore & all devices!'
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save site settings');
     } finally {
@@ -1170,6 +1338,7 @@ export function AdminPanel({
         updatedBy: user.uid,
       };
       await syncAllToServer(localSite, target, links);
+      let keyFirestoreWarn: string | null = null;
       try {
         await setDoc(doc(db, 'keySettings', 'main'), payload);
       } catch (firstErr) {
@@ -1181,12 +1350,27 @@ export function AdminPanel({
             updatedBy: user.uid,
           });
         } catch (retryErr) {
-          console.warn('Firestore keySettings mirror write warning:', retryErr || firstErr);
+          keyFirestoreWarn =
+            retryErr instanceof Error
+              ? retryErr.message
+              : firstErr instanceof Error
+                ? firstErr.message
+                : 'Cloud mirror sync failed';
+          console.warn('Firestore keySettings mirror write warning:', keyFirestoreWarn);
         }
       }
       dirtyKeyRef.current = false;
       setLocalKeyState(target);
-      setNotice('Key verification, anti-bot protection & AroLinks configuration pushed live.');
+      if (keyFirestoreWarn) {
+        const cleanWarn = keyFirestoreWarn.replace(/\.+$/, '');
+        const emailHint = user.email ? ` (signed in as ${user.email})` : '';
+        setNotice(null);
+        setErrorMsg(
+          `Saved on server, but Cloud Firestore sync failed for Key Settings: ${cleanWarn}${emailHint}. Click Retry Save or use Backup & Push All.`
+        );
+      } else {
+        setNotice('Key verification, anti-bot protection & AroLinks configuration pushed live to server & Cloud Firestore.');
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save key settings');
     } finally {
@@ -1196,33 +1380,232 @@ export function AdminPanel({
 
   async function handleSaveAroLinksCredentials(e: React.FormEvent) {
     e.preventDefault();
-    if (!apiUrlInput.trim()) {
+    let cleanUrl = apiUrlInput.trim().replace(/^["']|["']$/g, '').trim();
+    if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
+      cleanUrl = `https://${cleanUrl}`;
+    }
+    const enteredToken = apiTokenInput.trim().replace(/^["']|["']$/g, '').trim();
+    if (!cleanUrl) {
       setErrorMsg('AroLinks API URL is required.');
       return;
     }
-    if (!apiTokenInput.trim() && !hasSavedToken) {
+    if (!enteredToken && !hasSavedToken) {
       setErrorMsg('AroLinks API Token is required.');
       return;
     }
     setSaving(true);
     setErrorMsg(null);
     setNotice(null);
+    setVaultError(null);
     try {
       const res = await adminFetch('/api/admin/arolinks/credentials', {
         method: 'POST',
         body: JSON.stringify({
-          apiUrl: apiUrlInput.trim(),
-          apiToken: apiTokenInput.trim(),
+          apiUrl: cleanUrl,
+          apiToken: enteredToken,
         }),
       });
+      setApiUrlInput(res.arolinksCredentials?.apiUrl || cleanUrl);
       setApiTokenInput('');
       setHasSavedToken(Boolean(res.arolinksCredentials?.hasToken));
       setTokenPreview(res.arolinksCredentials?.tokenPreview || '');
       setIntegration(res.integration || null);
-      setNotice('AroLinks API URL and Token saved securely on the server.');
+
+      // Persist in admin-only Firestore Cloud Vault so admin visits auto-restore after restarts
+      let vaultSynced = false;
+      if (user) {
+        try {
+          let tokenForVault = enteredToken;
+          if (!tokenForVault) {
+            const existingVault = await getDoc(doc(db, 'arolinksSettings', 'main'));
+            const prevTok = existingVault.exists() ? String(existingVault.data()?.apiToken || '').trim() : '';
+            tokenForVault = prevTok;
+          }
+          if (tokenForVault) {
+            await setDoc(doc(db, 'arolinksSettings', 'main'), {
+              apiUrl: res.arolinksCredentials?.apiUrl || cleanUrl,
+              apiToken: tokenForVault,
+              updatedAt: serverTimestamp(),
+              updatedBy: user.uid,
+            });
+            setVaultApiUrl(res.arolinksCredentials?.apiUrl || cleanUrl);
+            setVaultStatus('synced');
+            vaultSynced = true;
+          }
+        } catch (vaultErr) {
+          setVaultStatus('error');
+          setVaultError(
+            vaultErr instanceof Error ? vaultErr.message : 'Cloud Vault write failed.'
+          );
+        }
+      }
+
+      const envLocked = Boolean(res.integration?.hasEnvUrl && res.integration?.hasEnvToken);
+      setNotice(
+        envLocked
+          ? 'AroLinks API URL & Token saved and permanently locked via Environment Secrets.'
+          : vaultSynced
+            ? 'AroLinks API URL & Token saved on server AND backed up in Cloud Vault. Tip: Also add the 3 Environment Secrets below for 100% zero-restart cold starts even when Admin Panel is closed.'
+            : 'AroLinks API URL & Token saved on server. Re-enter the token once to also back it up in Cloud Vault.'
+      );
       await onConfigUpdated();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save AroLinks credentials');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCopySecretName(name: string) {
+    try {
+      await navigator.clipboard.writeText(name);
+      setCopiedSecretName(name);
+      window.setTimeout(() => setCopiedSecretName((prev) => (prev === name ? null : prev)), 1800);
+    } catch {
+      setNotice(`Secret name: ${name}`);
+    }
+  }
+
+  async function handleRestoreAroLinksFromVault() {
+    if (!user) return;
+    setVaultStatus('restoring');
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const snap = await getDoc(doc(db, 'arolinksSettings', 'main'));
+      if (!snap.exists()) {
+        setVaultStatus('missing');
+        setErrorMsg('No AroLinks credentials found in Cloud Vault yet. Save your API URL & Token once to back them up.');
+        return;
+      }
+      const d = snap.data();
+      const vUrl = String(d.apiUrl || '').trim();
+      const vToken = String(d.apiToken || '').trim();
+      if (!vUrl || !vToken) {
+        setVaultStatus('missing');
+        setErrorMsg('Cloud Vault entry is incomplete. Please save your API URL & Token again.');
+        return;
+      }
+      const res = await adminFetch('/api/admin/arolinks/credentials', {
+        method: 'POST',
+        body: JSON.stringify({ apiUrl: vUrl, apiToken: vToken, autoRestore: true }),
+      });
+      setApiUrlInput(vUrl);
+      setHasSavedToken(Boolean(res.arolinksCredentials?.hasToken));
+      setTokenPreview(res.arolinksCredentials?.tokenPreview || '');
+      setIntegration(res.integration || null);
+      setVaultApiUrl(vUrl);
+      setVaultStatus('synced');
+      setNotice('AroLinks API URL & Token restored cleanly from Cloud Vault.');
+      await onConfigUpdated();
+    } catch (err) {
+      setVaultStatus('error');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to restore from Cloud Vault');
+    }
+  }
+
+  async function handleUploadCategoryAsset(file: File, _role: 'logo' | 'thumbnail'): Promise<string> {
+    const compressed = await compressImageForGlobalStore(file, 'asset');
+    return persistImageGlobally(compressed, 'asset');
+  }
+
+  async function handleSaveCategorySettings(next: CategorySettings) {
+    setSaving(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await adminFetch('/api/admin/categories', {
+        method: 'POST',
+        body: JSON.stringify(next),
+      });
+      const saved: CategorySettings = res.categorySettings || next;
+      setCategorySettings(saved);
+
+      let fsWarn = '';
+      if (user) {
+        try {
+          await setDoc(doc(db, 'categorySettings', 'main'), {
+            gateEnabled: Boolean(saved.gateEnabled),
+            pickerLayout: saved.pickerLayout === 'vertical' ? 'vertical' : 'horizontal',
+            defaultExamLayout: saved.defaultExamLayout === 'vertical' ? 'vertical' : 'horizontal',
+            categories: saved.categories || [],
+            bookMetaOverrides: saved.bookMetaOverrides || {},
+            updatedAt: serverTimestamp(),
+            updatedBy: user.uid,
+          });
+        } catch (fsErr) {
+          fsWarn = fsErr instanceof Error ? fsErr.message : 'Firestore sync failed';
+        }
+      }
+
+      if (fsWarn) {
+        setNotice('Categories saved on server (Cloud sync warning — retry in a moment).');
+      } else {
+        setNotice('Categories, thumbnails, logos & layouts saved and published live!');
+      }
+      await onConfigUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save category settings');
+      throw err;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSaveExternalLinks(nextLinks: ExternalMockLinkItem[], deletedIds: string[]) {
+    setSaving(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await adminFetch('/api/admin/external-links', {
+        method: 'POST',
+        body: JSON.stringify({ links: nextLinks }),
+      });
+      const saved: ExternalMockLinkItem[] = Array.isArray(res.links) ? res.links : nextLinks;
+      setExternalLinks(saved);
+
+      if (user) {
+        const ops: Array<
+          | { kind: 'set'; item: ExternalMockLinkItem; idx: number }
+          | { kind: 'delete'; id: string }
+        > = [
+          ...saved.map((item, idx) => ({ kind: 'set' as const, item, idx })),
+          ...deletedIds
+            .filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+            .map((id) => ({ kind: 'delete' as const, id })),
+        ];
+        const CHUNK_SIZE = 200;
+        for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+          const batch = writeBatch(db);
+          for (const op of ops.slice(i, i + CHUNK_SIZE)) {
+            if (op.kind === 'set') {
+              batch.set(doc(db, 'externalMockLinks', op.item.id), {
+                id: op.item.id,
+                title: op.item.title,
+                category: op.item.category,
+                description: op.item.description || '',
+                url: op.item.url,
+                logoUrl: op.item.logoUrl || '',
+                thumbnailUrl: op.item.thumbnailUrl || '',
+                badgeText: op.item.badgeText || 'FREE',
+                layoutOrder: op.idx,
+                enabled: Boolean(op.item.enabled),
+                updatedAt: serverTimestamp(),
+                updatedBy: user.uid,
+              });
+            } else {
+              batch.delete(doc(db, 'externalMockLinks', op.id));
+            }
+          }
+          await batch.commit();
+        }
+      }
+
+      setNotice(`Saved & published ${saved.length} RaavanKingX free mock links to server & cloud!`);
+      await onConfigUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save external mock links');
+      throw err;
     } finally {
       setSaving(false);
     }
@@ -1772,6 +2155,78 @@ export function AdminPanel({
     }
   }
 
+  const loadShieldData = useCallback(async () => {
+    if (!user) return;
+    try {
+      const data = await adminFetch('/api/admin/shield');
+      if (data?.ok) {
+        setShieldData({
+          config: data.config,
+          env: data.env,
+          stats: data.stats,
+          bannedIps: Array.isArray(data.bannedIps) ? data.bannedIps : [],
+          recentEvents: Array.isArray(data.recentEvents) ? data.recentEvents : [],
+        });
+      }
+    } catch {
+      // Non-blocking telemetry refresh
+    }
+  }, [adminFetch, user]);
+
+  useEffect(() => {
+    if (activeTab === 'security' && user) {
+      void loadShieldData();
+    }
+  }, [activeTab, loadShieldData, user]);
+
+  async function handleSaveShield(config: Partial<SecurityShieldConfig>) {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      await adminFetch('/api/admin/shield', {
+        method: 'POST',
+        body: JSON.stringify(config),
+      });
+      await loadShieldData();
+      setNotice('Cloudflare & Edge Shield full protection settings applied live!');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save shield settings');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleUnbanShieldIp(ip: string, clearAll = false) {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      await adminFetch('/api/admin/shield/unban', {
+        method: 'POST',
+        body: JSON.stringify({ ip, clearAll }),
+      });
+      await loadShieldData();
+      setNotice(clearAll ? 'Cleared all temporary IP auto-bans.' : `Unbanned IP ${ip}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to unban IP');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleResetShieldStats() {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      await adminFetch('/api/admin/shield/reset-stats', { method: 'POST' });
+      await loadShieldData();
+      setNotice('Security shield counters and event log cleared.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to reset shield stats');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleAddAdminMember(email: string, uid: string, role: 'admin' | 'super_admin') {
     setSaving(true);
     setErrorMsg(null);
@@ -1816,19 +2271,782 @@ export function AdminPanel({
     }
   }
 
-  async function handleDownloadBackup() {
+  function buildFirestoreSiteMirrorPayload(raw: SiteSettings, uid: string) {
+    const gateSeconds = Math.max(1, Math.min(30, Math.floor(Number(raw.telegramGateSeconds || 5))));
+    const loadingDurationSeconds = normalizeLoadingDurationSec(raw.loadingDurationSeconds);
+    const safeUrl = (val: unknown, maxLen: number, fallback = '') => {
+      const normalized = normalizeAdminExternalUrl(val).slice(0, maxLen);
+      return isRuleSafeUrlOrEmpty(normalized, maxLen) ? normalized : fallback;
+    };
+    const rawBanners = Array.isArray(raw.homeBanners) ? raw.homeBanners.slice(0, 7) : [];
+    const cleanBanners: HomeBannerSlide[] = rawBanners
+      .map((b, idx) => ({
+        id: String(b?.id || `banner_${idx + 1}`).slice(0, 64),
+        imageUrl: safeUrl(b?.imageUrl || '', 500),
+        title: String(b?.title || '').trim().slice(0, 140),
+        subtitle: String(b?.subtitle || '').trim().slice(0, 200),
+        textStyle: (
+          b?.textStyle === 'red_white' || b?.textStyle === 'orange' || b?.textStyle === 'gold'
+            ? b.textStyle
+            : 'white'
+        ) as HomeBannerSlide['textStyle'],
+        textPosition: (b?.textPosition === 'center' ? 'center' : 'bottom') as HomeBannerSlide['textPosition'],
+        linkUrl: safeUrl(b?.linkUrl || '', 300),
+      }))
+      .filter((b) => Boolean(b.imageUrl))
+      .slice(0, 7);
+
+    const cleanChannels: SocialGateChannel[] = (Array.isArray(raw.socialGateChannels) ? raw.socialGateChannels : [])
+      .map((c, idx) => ({
+        id: String(c?.id || `ch_${idx + 1}`).slice(0, 48),
+        platform: (
+          c?.platform === 'youtube' ||
+          c?.platform === 'instagram' ||
+          c?.platform === 'whatsapp' ||
+          c?.platform === 'custom'
+            ? c.platform
+            : 'telegram'
+        ) as SocialGateChannel['platform'],
+        title: String(c?.title || 'Official Channel').trim().slice(0, 80),
+        description: String(c?.description || '').trim().slice(0, 160),
+        buttonText: String(c?.buttonText || 'JOIN NOW').trim().slice(0, 40),
+        url: safeUrl(c?.url || '', 300),
+        enabled: c?.enabled !== false,
+      }))
+      .filter((c) => Boolean(c.url))
+      .slice(0, 10);
+
+    const rawAdClient = typeof raw.adsenseClientId === 'string' ? raw.adsenseClientId.trim() : DEFAULT_ADSENSE_CLIENT_ID;
+    const cleanAdClient = rawAdClient === '' ? '' : isValidAdClientId(rawAdClient) ? rawAdClient : DEFAULT_ADSENSE_CLIENT_ID;
+    const cleanAdsTxt = (
+      typeof raw.adsTxtContent === 'string'
+        ? raw.adsTxtContent
+        : cleanAdClient
+          ? `google.com, ${cleanAdClient.replace(/^ca-/, '')}, DIRECT, f08c47fec0942fa0`
+          : ''
+    )
+      .replace(/[<>]/g, '')
+      .slice(0, 2000);
+    const rawPlacements = Array.isArray(raw.adsPlacements) ? raw.adsPlacements : DEFAULT_AD_PLACEMENTS;
+    const cleanPlacements = DEFAULT_AD_PLACEMENTS.map((def) => {
+      const match = rawPlacements.find((p) => p?.id === def.id);
+      const slotNum = (match?.slotId || '').replace(/\D+/g, '').slice(0, 24);
+      const fmt =
+        match?.format === 'horizontal' || match?.format === 'rectangle' || match?.format === 'fluid'
+          ? match.format
+          : def.format;
+      return {
+        id: def.id,
+        label: (match?.label || def.label).trim().slice(0, 80) || def.label,
+        enabled: match ? Boolean(match.enabled) : def.enabled,
+        slotId: /^\d{6,24}$/.test(slotNum) ? slotNum : '',
+        format: fmt,
+        responsive: match ? match.responsive !== false : true,
+      };
+    });
+
+    const safeTheme: SiteThemeMode =
+      raw.themeMode === 'white' || raw.themeMode === 'black' || raw.themeMode === 'red_white'
+        ? raw.themeMode
+        : 'obsidian';
+    const safeAccent: SiteTextAccent =
+      raw.textAccent === 'orange' || raw.textAccent === 'red' || raw.textAccent === 'white'
+        ? raw.textAccent
+        : 'default';
+    const safeFont: SiteFontFamily =
+      raw.fontFamily === 'editorial' ||
+      raw.fontFamily === 'condensed' ||
+      raw.fontFamily === 'clean' ||
+      raw.fontFamily === 'mono'
+        ? raw.fontFamily
+        : 'modern';
+    const safeLoadingAnim: SiteLoadingAnimation =
+      raw.loadingAnimation === 'pulse' ||
+      raw.loadingAnimation === 'flip3d' ||
+      raw.loadingAnimation === 'float' ||
+      raw.loadingAnimation === 'radar' ||
+      raw.loadingAnimation === 'none'
+        ? raw.loadingAnimation
+        : 'orbit';
+
+    return {
+      brandName: (String(raw.brandName || 'RaavanKingX').trim() || 'RaavanKingX').slice(0, 60),
+      poweredByText: (String(raw.poweredByText || 'Powered by RaavanKingX').trim() || 'Powered by RaavanKingX').slice(0, 80),
+      logoUrl: safeUrl(raw.logoUrl || DEFAULT_LOGO_URL, 500, DEFAULT_LOGO_URL) || DEFAULT_LOGO_URL,
+      loadingLogoUrl: safeUrl(raw.loadingLogoUrl || '', 500),
+      loadingAnimation: safeLoadingAnim,
+      loadingDurationSeconds,
+      activationPhotoUrl: safeUrl(raw.activationPhotoUrl || '', 500),
+      themeMode: safeTheme,
+      textAccent: safeAccent,
+      fontFamily: safeFont,
+      forceGlobalTheme: Boolean(raw.forceGlobalTheme),
+      homeBannerUrl: cleanBanners[0]?.imageUrl || '',
+      homeBannerTitle: String(cleanBanners[0]?.title || raw.homeBannerTitle || '').slice(0, 140),
+      homeBanners: cleanBanners,
+      websiteOpen: Boolean(raw.websiteOpen),
+      maintenanceTitle: String(raw.maintenanceTitle || '').slice(0, 120),
+      maintenanceMessage: String(raw.maintenanceMessage || '').slice(0, 500),
+      announcementEnabled: Boolean(raw.announcementEnabled),
+      announcementTitle: String(raw.announcementTitle || '').slice(0, 120),
+      announcementBody: String(raw.announcementBody || '').slice(0, 600),
+      announcementImageUrl: safeUrl(raw.announcementImageUrl || '', 500),
+      announcementBlink: Boolean(raw.announcementBlink),
+      announcementStyle:
+        raw.announcementStyle === 'urgent' || raw.announcementStyle === 'gold' ? raw.announcementStyle : 'cyan',
+      announcementPublishedAt: String(raw.announcementPublishedAt || '').slice(0, 60),
+      liveBannerEnabled: Boolean(raw.liveBannerEnabled),
+      liveBannerText: String(raw.liveBannerText || '').slice(0, 240),
+      liveBannerStyle: raw.liveBannerStyle === 'urgent' || raw.liveBannerStyle === 'gold' ? raw.liveBannerStyle : 'info',
+      liveBannerUpdatedAt: String(raw.liveBannerUpdatedAt || '').slice(0, 60),
+      hiddenBookIds: (Array.isArray(raw.hiddenBookIds) ? raw.hiddenBookIds : [])
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128)
+        .slice(0, 200),
+      telegramEnabled: Boolean(raw.telegramEnabled),
+      telegramGateEnabled: Boolean(raw.telegramGateEnabled),
+      telegramGateSeconds: gateSeconds,
+      telegramChannelName: String(raw.telegramChannelName || '').slice(0, 80),
+      telegramUrl: safeUrl(raw.telegramUrl || '', 300),
+      socialGateMode: raw.socialGateMode === 'any_one' ? 'any_one' : 'all_sequence',
+      socialGateChannels: cleanChannels,
+      socialSectionEnabled: Boolean(raw.socialSectionEnabled),
+      instagramUrl: safeUrl(raw.instagramUrl || '', 300),
+      youtubeUrl: safeUrl(raw.youtubeUrl || '', 300),
+      whatsappUrl: safeUrl(raw.whatsappUrl || '', 300),
+      ownerName: (String(raw.ownerName || 'RaavanKingX').trim() || 'RaavanKingX').slice(0, 80),
+      ownerRole: (String(raw.ownerRole || 'Founder & Lead Developer').trim() || 'Founder & Lead Developer').slice(0, 80),
+      ownerBio: String(raw.ownerBio || '').trim().slice(0, 240),
+      ownerPhotoUrl: safeUrl(raw.ownerPhotoUrl || '', 500),
+      adsenseEnabled: raw.adsenseEnabled !== false,
+      adsenseClientId: cleanAdClient,
+      adsAutoAdsEnabled: raw.adsAutoAdsEnabled !== false,
+      adsTestMode: Boolean(raw.adsTestMode),
+      adsHideDuringMock: raw.adsHideDuringMock !== false,
+      adsHideInAdmin: raw.adsHideInAdmin !== false,
+      adsTxtContent: cleanAdsTxt,
+      adsPlacements: cleanPlacements,
+      updatedAt: serverTimestamp(),
+      updatedBy: uid,
+    };
+  }
+
+  async function writeSiteSettingsToFirestore(
+    fullPayload: Record<string, unknown>,
+    uid: string
+  ): Promise<{ ok: boolean; detail: string }> {
+    try {
+      await setDoc(doc(db, 'siteSettings', 'main'), fullPayload);
+      return { ok: true, detail: 'Branding, banners, ads & social synced' };
+    } catch (firstErr) {
+      if (user) {
+        try {
+          await user.getIdToken(true);
+          await setDoc(doc(db, 'siteSettings', 'main'), {
+            ...fullPayload,
+            updatedAt: serverTimestamp(),
+            updatedBy: uid,
+          });
+          return { ok: true, detail: 'Branding, banners, ads & social synced' };
+        } catch {
+          // proceed to group-by-group merge fallback to pinpoint exact blocked group
+        }
+      }
+      const primaryMsg = firstErr instanceof Error ? firstErr.message : 'Write failed';
+      const corePayload = {
+        brandName: fullPayload.brandName,
+        poweredByText: fullPayload.poweredByText,
+        logoUrl: fullPayload.logoUrl,
+        websiteOpen: fullPayload.websiteOpen,
+        announcementEnabled: fullPayload.announcementEnabled,
+        telegramEnabled: fullPayload.telegramEnabled,
+        updatedAt: serverTimestamp(),
+        updatedBy: uid,
+      };
+      const groups: Array<{ name: string; fields: Record<string, unknown> }> = [
+        {
+          name: 'theme',
+          fields: {
+            loadingLogoUrl: fullPayload.loadingLogoUrl,
+            loadingAnimation: fullPayload.loadingAnimation,
+            loadingDurationSeconds: fullPayload.loadingDurationSeconds,
+            activationPhotoUrl: fullPayload.activationPhotoUrl,
+            themeMode: fullPayload.themeMode,
+            textAccent: fullPayload.textAccent,
+            fontFamily: fullPayload.fontFamily,
+            forceGlobalTheme: fullPayload.forceGlobalTheme,
+          },
+        },
+        {
+          name: 'banners',
+          fields: {
+            homeBannerUrl: fullPayload.homeBannerUrl,
+            homeBannerTitle: fullPayload.homeBannerTitle,
+            homeBanners: fullPayload.homeBanners,
+          },
+        },
+        {
+          name: 'maintenance',
+          fields: {
+            maintenanceTitle: fullPayload.maintenanceTitle,
+            maintenanceMessage: fullPayload.maintenanceMessage,
+          },
+        },
+        {
+          name: 'announcement',
+          fields: {
+            announcementTitle: fullPayload.announcementTitle,
+            announcementBody: fullPayload.announcementBody,
+            announcementImageUrl: fullPayload.announcementImageUrl,
+            announcementBlink: fullPayload.announcementBlink,
+            announcementStyle: fullPayload.announcementStyle,
+            announcementPublishedAt: fullPayload.announcementPublishedAt,
+          },
+        },
+        {
+          name: 'liveBanner',
+          fields: {
+            liveBannerEnabled: fullPayload.liveBannerEnabled,
+            liveBannerText: fullPayload.liveBannerText,
+            liveBannerStyle: fullPayload.liveBannerStyle,
+            liveBannerUpdatedAt: fullPayload.liveBannerUpdatedAt,
+          },
+        },
+        {
+          name: 'hiddenBookIds',
+          fields: { hiddenBookIds: fullPayload.hiddenBookIds },
+        },
+        {
+          name: 'social',
+          fields: {
+            telegramGateEnabled: fullPayload.telegramGateEnabled,
+            telegramGateSeconds: fullPayload.telegramGateSeconds,
+            telegramChannelName: fullPayload.telegramChannelName,
+            telegramUrl: fullPayload.telegramUrl,
+            socialGateMode: fullPayload.socialGateMode,
+            socialGateChannels: fullPayload.socialGateChannels,
+            socialSectionEnabled: fullPayload.socialSectionEnabled,
+            instagramUrl: fullPayload.instagramUrl,
+            youtubeUrl: fullPayload.youtubeUrl,
+            whatsappUrl: fullPayload.whatsappUrl,
+          },
+        },
+        {
+          name: 'owner',
+          fields: {
+            ownerName: fullPayload.ownerName,
+            ownerRole: fullPayload.ownerRole,
+            ownerBio: fullPayload.ownerBio,
+            ownerPhotoUrl: fullPayload.ownerPhotoUrl,
+          },
+        },
+        {
+          name: 'adsense',
+          fields: {
+            adsenseEnabled: fullPayload.adsenseEnabled,
+            adsenseClientId: fullPayload.adsenseClientId,
+            adsAutoAdsEnabled: fullPayload.adsAutoAdsEnabled,
+            adsTestMode: fullPayload.adsTestMode,
+            adsHideDuringMock: fullPayload.adsHideDuringMock,
+            adsHideInAdmin: fullPayload.adsHideInAdmin,
+            adsTxtContent: fullPayload.adsTxtContent,
+            adsPlacements: fullPayload.adsPlacements,
+          },
+        },
+      ];
+      try {
+        await setDoc(doc(db, 'siteSettings', 'main'), corePayload, { merge: true });
+        const failedGroups: string[] = [];
+        const okGroups: string[] = [];
+        for (const g of groups) {
+          try {
+            await setDoc(
+              doc(db, 'siteSettings', 'main'),
+              { ...g.fields, updatedAt: serverTimestamp(), updatedBy: uid },
+              { merge: true }
+            );
+            okGroups.push(g.name);
+          } catch {
+            failedGroups.push(g.name);
+          }
+        }
+        if (failedGroups.length > 0) {
+          return {
+            ok: false,
+            detail: `Saved core + [${okGroups.join(', ')}]; blocked group(s): [${failedGroups.join(', ')}]`,
+          };
+        }
+        return { ok: true, detail: 'All site setting groups synced via merge' };
+      } catch (coreErr) {
+        const coreMsg = coreErr instanceof Error ? coreErr.message : primaryMsg;
+        return {
+          ok: false,
+          detail: `${coreMsg} (core check failed; signed in as ${user?.email || 'unknown'})`,
+        };
+      }
+    }
+  }
+
+  async function pushSnapshotToFirestore(
+    snapshot: {
+      siteSettings?: SiteSettings;
+      keySettings?: KeySettings;
+      arolinksLinks?: AroLinksLinkItem[];
+      customBooks?: CustomBookRecord[];
+      blockedDevices?: BlockedDeviceRecord[];
+      liveBroadcast?: PortalBroadcastPayload | null;
+      announcements?: AdminAnnouncementItem[];
+      voiceSettings?: BackgroundVoiceSettings | null;
+      mediaAssets?: Array<{ assetId: string; kind: string; mimeType: string; dataBase64: string }>;
+      audioAssets?: Array<{ audioId: string; ext: string; mimeType: string; dataBase64: string; sizeBytes?: number }>;
+    },
+    updateStep: (label: string, status: BackupPushStep['status'], detail?: string) => void
+  ): Promise<number> {
+    if (!user) throw new Error('Sign in required to push to Cloud Firestore.');
+    await user.getIdToken(true).catch(() => undefined);
+    let errors = 0;
+
+    // 1. Uploaded Images -> publicAssets
+    const mediaList = Array.isArray(snapshot.mediaAssets) ? snapshot.mediaAssets : [];
+    updateStep('Logos & Images → Cloud', 'running', `${mediaList.length} image(s) queued`);
+    if (mediaList.length === 0) {
+      updateStep('Logos & Images → Cloud', 'done', 'No bundled images to mirror');
+    } else {
+      let okCount = 0;
+      let lastErr = '';
+      for (const m of mediaList) {
+        const assetId = String(m?.assetId || '').trim();
+        const mimeType = String(m?.mimeType || '').trim().toLowerCase();
+        const dataBase64 = String(m?.dataBase64 || '').trim();
+        const kind = ['logo', 'loading_logo', 'activation_photo', 'owner_photo', 'banner', 'announcement', 'asset'].includes(
+          String(m?.kind || '')
+        )
+          ? String(m.kind)
+          : 'asset';
+        if (
+          !/^[a-zA-Z0-9_-]{1,128}$/.test(assetId) ||
+          !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mimeType) ||
+          dataBase64.length < 10 ||
+          dataBase64.length > 480_000
+        ) {
+          continue;
+        }
+        try {
+          await setDoc(doc(db, 'publicAssets', assetId), {
+            kind,
+            mimeType,
+            dataBase64,
+            updatedAt: serverTimestamp(),
+            updatedBy: user.uid,
+          });
+          okCount += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Write failed';
+        }
+      }
+      if (okCount === 0 && lastErr) {
+        errors += 1;
+        updateStep('Logos & Images → Cloud', 'error', lastErr);
+      } else {
+        updateStep('Logos & Images → Cloud', 'done', `${okCount}/${mediaList.length} synced`);
+      }
+    }
+
+    // 2. Site Settings -> siteSettings/main
+    updateStep('Site Settings → Cloud', 'running');
+    if (snapshot.siteSettings) {
+      const fullPayload = buildFirestoreSiteMirrorPayload(snapshot.siteSettings, user.uid);
+      const saveResult = await writeSiteSettingsToFirestore(fullPayload, user.uid);
+      if (saveResult.ok) {
+        updateStep('Site Settings → Cloud', 'done', saveResult.detail);
+      } else {
+        errors += 1;
+        updateStep('Site Settings → Cloud', 'error', saveResult.detail);
+      }
+    } else {
+      updateStep('Site Settings → Cloud', 'done', 'No changes in payload');
+    }
+
+    // 3. Key Settings -> keySettings/main
+    updateStep('Key Settings → Cloud', 'running');
+    if (snapshot.keySettings) {
+      try {
+        await setDoc(doc(db, 'keySettings', 'main'), {
+          arolinksEnabled: Boolean(snapshot.keySettings.arolinksEnabled),
+          keyGenerationEnabled: Boolean(snapshot.keySettings.keyGenerationEnabled),
+          keyVerificationRequired: snapshot.keySettings.keyVerificationRequired !== false,
+          botProtectionEnabled: snapshot.keySettings.botProtectionEnabled !== false,
+          adPageCount: Math.max(1, Math.min(15, Math.floor(Number(snapshot.keySettings.adPageCount || 1)))),
+          defaultDurationDays: Math.max(0, Math.min(3650, Math.floor(Number(snapshot.keySettings.defaultDurationDays || 0)))),
+          customDurationDays: Math.max(0, Math.min(3650, Math.floor(Number(snapshot.keySettings.customDurationDays || 0)))),
+          singleDeviceBinding: Boolean(snapshot.keySettings.singleDeviceBinding),
+          maxActivationsPerKey: Math.max(1, Math.min(100, Math.floor(Number(snapshot.keySettings.maxActivationsPerKey || 1)))),
+          updatedAt: serverTimestamp(),
+          updatedBy: user.uid,
+        });
+        updateStep('Key Settings → Cloud', 'done', 'Verification & AroLinks rules synced');
+      } catch (err) {
+        errors += 1;
+        updateStep('Key Settings → Cloud', 'error', err instanceof Error ? err.message : 'Write failed');
+      }
+    } else {
+      updateStep('Key Settings → Cloud', 'done', 'No changes in payload');
+    }
+
+    // 4. AroLinks Gates -> arolinksLinks/*
+    const linkList = Array.isArray(snapshot.arolinksLinks) ? snapshot.arolinksLinks.slice(0, 50) : [];
+    updateStep('AroLinks Gates → Cloud', 'running', `${linkList.length} gate(s)`);
+    if (linkList.length === 0) {
+      updateStep('AroLinks Gates → Cloud', 'done', '0 gates to mirror');
+    } else {
+      let okLinks = 0;
+      let skippedEmpty = 0;
+      let lastErr = '';
+      for (let i = 0; i < linkList.length; i++) {
+        const l = linkList[i];
+        const linkId = String(l?.id || `link_${i + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        const dest = normalizeAdminExternalUrl(l?.destinationUrl || '').slice(0, 500);
+        if (!linkId || !/^https?:\/\//i.test(dest)) {
+          skippedEmpty += 1;
+          continue;
+        }
+        const fields = {
+          label: (String(l?.label || `Gate ${i + 1}`).trim() || `Gate ${i + 1}`).slice(0, 80),
+          destinationUrl: dest,
+          sequence: Math.max(1, Math.min(100, Math.floor(Number(l?.sequence || i + 1)))),
+          enabled: Boolean(l?.enabled),
+          customAlias: String(l?.customAlias || '').slice(0, 80),
+          apiOptions: String(l?.apiOptions || '').slice(0, 300),
+          updatedAt: serverTimestamp(),
+        };
+        try {
+          const ref = doc(db, 'arolinksLinks', linkId);
+          const existing = await getDoc(ref);
+          if (existing.exists()) {
+            await updateDoc(ref, fields);
+          } else {
+            await setDoc(ref, { ...fields, createdAt: serverTimestamp() });
+          }
+          okLinks += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Write failed';
+        }
+      }
+      if (okLinks === 0 && lastErr) {
+        errors += 1;
+        updateStep('AroLinks Gates → Cloud', 'error', lastErr);
+      } else if (skippedEmpty > 0) {
+        updateStep(
+          'AroLinks Gates → Cloud',
+          'done',
+          `${okLinks}/${linkList.length} synced (${skippedEmpty} skipped — add Destination URL in AroLinks tab)`
+        );
+      } else {
+        updateStep('AroLinks Gates → Cloud', 'done', `${okLinks}/${linkList.length} synced`);
+      }
+    }
+
+    // 5. Custom Books/Mocks -> customBooks/*
+    const bookList = Array.isArray(snapshot.customBooks) ? snapshot.customBooks.slice(0, 40) : [];
+    updateStep('Custom Books/Mocks → Cloud', 'running', `${bookList.length} book(s)`);
+    if (bookList.length === 0) {
+      updateStep('Custom Books/Mocks → Cloud', 'done', '0 custom books to mirror');
+    } else {
+      let okBooks = 0;
+      let lastErr = '';
+      for (const b of bookList) {
+        const bookId = String(b?.id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        if (!bookId) continue;
+        const cleanCover = normalizeAdminExternalUrl(b?.coverImageUrl || '').slice(0, 500);
+        const safeCover = isRuleSafeUrlOrEmpty(cleanCover, 500) ? cleanCover : '';
+        const cleanChapters = (Array.isArray(b?.chapters) ? b.chapters : [])
+          .filter((ch): ch is CustomBookRecord['chapters'][number] => Boolean(ch && typeof ch.chapterId === 'string'))
+          .slice(0, 40);
+        const cleanQuestions = (Array.isArray(b?.questions) ? b.questions : [])
+          .filter((q): q is CustomBookRecord['questions'][number] => Boolean(q && typeof q.id === 'string'))
+          .slice(0, 150);
+        const baseBook = {
+          id: bookId,
+          name: (String(b?.name || 'Custom Book').trim() || 'Custom Book').slice(0, 140),
+          subject: (String(b?.subject || 'General').trim() || 'General').slice(0, 60),
+          description: String(b?.description || '').slice(0, 400),
+          coverImageUrl: safeCover,
+          durationMinutes: Math.max(1, Math.min(300, Number(b?.durationMinutes || 30))),
+          marksPerQuestion: Math.max(0, Math.min(10, Number(b?.marksPerQuestion ?? 1))),
+          negativeMark: Math.max(0, Math.min(5, Number(b?.negativeMark ?? 0))),
+          enabled: b?.enabled !== false,
+          chapters: cleanChapters,
+          questions: cleanQuestions,
+          updatedAt: serverTimestamp(),
+          updatedBy: user.uid,
+        };
+        try {
+          const ref = doc(db, 'customBooks', bookId);
+          const existing = await getDoc(ref);
+          if (existing.exists()) {
+            await updateDoc(ref, baseBook);
+          } else {
+            await setDoc(ref, { ...baseBook, createdAt: serverTimestamp() });
+          }
+          okBooks += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Write failed';
+        }
+      }
+      if (okBooks === 0 && lastErr) {
+        errors += 1;
+        updateStep('Custom Books/Mocks → Cloud', 'error', lastErr);
+      } else {
+        updateStep('Custom Books/Mocks → Cloud', 'done', `${okBooks}/${bookList.length} mirrored (HTML mocks stay on server)`);
+      }
+    }
+
+    // 6. Blocked Devices -> blockedDevices/*
+    const blockList = Array.isArray(snapshot.blockedDevices) ? snapshot.blockedDevices.slice(0, 50) : [];
+    updateStep('Blocked Devices → Cloud', 'running', `${blockList.length} device(s)`);
+    if (blockList.length === 0) {
+      updateStep('Blocked Devices → Cloud', 'done', '0 blocked devices');
+    } else {
+      let okBlocks = 0;
+      let lastErr = '';
+      for (const d of blockList) {
+        const devId = String(d?.deviceId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        if (!devId) continue;
+        const reason = String(d?.reason || 'Blocked by admin').slice(0, 240);
+        try {
+          const ref = doc(db, 'blockedDevices', devId);
+          const existing = await getDoc(ref);
+          if (existing.exists()) {
+            await updateDoc(ref, { reason });
+          } else {
+            await setDoc(ref, {
+              deviceId: devId,
+              reason,
+              blockedAt: serverTimestamp(),
+              blockedBy: user.uid,
+            });
+          }
+          okBlocks += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Write failed';
+        }
+      }
+      if (okBlocks === 0 && lastErr) {
+        errors += 1;
+        updateStep('Blocked Devices → Cloud', 'error', lastErr);
+      } else {
+        updateStep('Blocked Devices → Cloud', 'done', `${okBlocks}/${blockList.length} synced`);
+      }
+    }
+
+    // 7. Live Broadcast -> portalBroadcasts/latest
+    updateStep('Live Broadcast → Cloud', 'running');
+    if (snapshot.liveBroadcast && snapshot.liveBroadcast.message) {
+      try {
+        await setDoc(doc(db, 'portalBroadcasts', 'latest'), {
+          message: String(snapshot.liveBroadcast.message).slice(0, 240),
+          style:
+            snapshot.liveBroadcast.style === 'urgent' || snapshot.liveBroadcast.style === 'gold'
+              ? snapshot.liveBroadcast.style
+              : 'info',
+          targetDeviceId: String(snapshot.liveBroadcast.targetDeviceId || '*').slice(0, 128),
+          active: Boolean(snapshot.liveBroadcast.active),
+          publishedAt: serverTimestamp(),
+          publishedBy: user.uid,
+        });
+        updateStep('Live Broadcast → Cloud', 'done', 'Broadcast banner synced');
+      } catch (err) {
+        errors += 1;
+        updateStep('Live Broadcast → Cloud', 'error', err instanceof Error ? err.message : 'Write failed');
+      }
+    } else {
+      updateStep('Live Broadcast → Cloud', 'done', 'No active broadcast');
+    }
+
+    // 8. Chunked Voice Audio Files -> publicAudio/{audioId} + chunks/{i}
+    const audioList = Array.isArray(snapshot.audioAssets) ? snapshot.audioAssets.slice(0, 25) : [];
+    updateStep('Voice Audio Files → Cloud', 'running', `${audioList.length} audio file(s) queued`);
+    if (audioList.length === 0) {
+      updateStep('Voice Audio Files → Cloud', 'done', 'No uploaded voice files to mirror');
+    } else {
+      const CHUNK_SIZE = 640_000;
+      let okAudio = 0;
+      let lastErr = '';
+      for (const a of audioList) {
+        const audioId = String(a?.audioId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        const ext = String(a?.ext || '').trim().toLowerCase();
+        const mimeType = String(a?.mimeType || '').trim().toLowerCase();
+        const b64 = String(a?.dataBase64 || '').trim();
+        if (
+          !audioId ||
+          !['mp3', 'wav', 'ogg', 'webm', 'm4a'].includes(ext) ||
+          !['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4'].includes(mimeType) ||
+          !b64
+        ) {
+          continue;
+        }
+        const totalChunks = Math.ceil(b64.length / CHUNK_SIZE);
+        const sizeBytes = Number(a?.sizeBytes) > 0 ? Math.floor(Number(a.sizeBytes)) : Math.floor((b64.length * 3) / 4);
+        if (totalChunks < 1 || totalChunks > 20 || sizeBytes < 1 || sizeBytes > 8_400_000) continue;
+        try {
+          // Write parent doc FIRST so existsAfter/exists rule succeeds for chunks
+          await setDoc(doc(db, 'publicAudio', audioId), {
+            audioId,
+            ext,
+            mimeType,
+            totalChunks,
+            sizeBytes,
+            updatedAt: serverTimestamp(),
+            updatedBy: user.uid,
+          });
+          for (let i = 0; i < totalChunks; i++) {
+            const slice = b64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+            await setDoc(doc(db, 'publicAudio', audioId, 'chunks', String(i)), {
+              index: i,
+              dataBase64: slice,
+              updatedAt: serverTimestamp(),
+              updatedBy: user.uid,
+            });
+          }
+          okAudio += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Write failed';
+        }
+      }
+      if (okAudio === 0 && lastErr) {
+        errors += 1;
+        updateStep('Voice Audio Files → Cloud', 'error', lastErr);
+      } else {
+        updateStep('Voice Audio Files → Cloud', 'done', `${okAudio}/${audioList.length} voice file(s) synced`);
+      }
+    }
+
+    // 9. Hidden Background Voice Settings -> voiceSettings/main
+    updateStep('Voice Settings → Cloud', 'running');
+    if (snapshot.voiceSettings) {
+      const cleanSlot = (slot: BackgroundVoiceSettings['loadingVoice']) => ({
+        enabled: Boolean(slot?.enabled),
+        audioUrl: isRuleSafeUrlOrEmpty(String(slot?.audioUrl || ''), 500) ? String(slot?.audioUrl || '').trim() : '',
+        audioMimeType: String(slot?.audioMimeType || '').slice(0, 60),
+        audioFileName: String(slot?.audioFileName || '').slice(0, 120),
+        audioDurationSec: Math.max(0, Math.min(3600, Math.floor(Number(slot?.audioDurationSec) || 0))),
+        volume: Math.max(0, Math.min(100, Math.round(Number(slot?.volume ?? 100)))),
+        loop: slot?.playOnceOnly === false ? Boolean(slot?.loop) : false,
+        playOnceOnly: slot?.playOnceOnly !== false,
+        continueAfterScreen: Boolean(slot?.continueAfterScreen),
+        updatedAt: String(slot?.updatedAt || '').slice(0, 60),
+      });
+      try {
+        await setDoc(doc(db, 'voiceSettings', 'main'), {
+          loadingVoice: cleanSlot(snapshot.voiceSettings.loadingVoice),
+          keyVerifyVoice: cleanSlot(snapshot.voiceSettings.keyVerifyVoice),
+          updatedAt: serverTimestamp(),
+          updatedBy: user.uid,
+        });
+        updateStep('Voice Settings → Cloud', 'done', 'Loading & Key Verify voices synced');
+      } catch (err) {
+        errors += 1;
+        updateStep('Voice Settings → Cloud', 'error', err instanceof Error ? err.message : 'Write failed');
+      }
+    } else {
+      updateStep('Voice Settings → Cloud', 'done', 'No voice settings to mirror');
+    }
+
+    // 10. Advanced Announcements -> portalAnnouncements/*
+    const annList = Array.isArray(snapshot.announcements) ? snapshot.announcements.slice(0, 100) : [];
+    updateStep('Announcements → Cloud', 'running', `${annList.length} announcement(s)`);
+    if (annList.length === 0) {
+      updateStep('Announcements → Cloud', 'done', '0 announcements to mirror');
+    } else {
+      let okAnn = 0;
+      let lastErr = '';
+      for (const ann of annList) {
+        const annId = String(ann?.id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        if (!annId) continue;
+        const safeUrl = (v: unknown) => {
+          const s = String(v || '').trim().slice(0, 500);
+          return isRuleSafeUrlOrEmpty(s, 500) ? s : '';
+        };
+        const priority =
+          ann?.priority === 'urgent' || ann?.priority === 'warning' || ann?.priority === 'success'
+            ? ann.priority
+            : 'info';
+        try {
+          await setDoc(doc(db, 'portalAnnouncements', annId), {
+            id: annId,
+            title: String(ann?.title || '').slice(0, 140),
+            message: String(ann?.message || '').slice(0, 2000),
+            priority,
+            blinkFast: Boolean(ann?.blinkFast),
+            autoPopup: ann?.autoPopup !== false,
+            dismissible: ann?.dismissible !== false,
+            closeDelaySeconds: Math.max(0, Math.min(15, Math.floor(Number(ann?.closeDelaySeconds) || 0))),
+            imageUrl: safeUrl(ann?.imageUrl),
+            audioUrl: safeUrl(ann?.audioUrl),
+            audioMimeType: String(ann?.audioMimeType || '').slice(0, 60),
+            audioDurationSec: Math.max(0, Math.min(3600, Math.floor(Number(ann?.audioDurationSec) || 0))),
+            audioFileName: String(ann?.audioFileName || '').slice(0, 120),
+            autoPlayAudio: ann?.autoPlayAudio !== false,
+            ctaLabel: String(ann?.ctaLabel || '').slice(0, 60),
+            ctaUrl: safeUrl(ann?.ctaUrl),
+            active: ann?.active !== false,
+            pinned: Boolean(ann?.pinned),
+            expiresAt: String(ann?.expiresAt || '').slice(0, 60),
+            likesCount: Math.max(0, Math.floor(Number(ann?.likesCount) || 0)),
+            viewsCount: Math.max(0, Math.floor(Number(ann?.viewsCount) || 0)),
+            audioPlaysCount: Math.max(0, Math.floor(Number(ann?.audioPlaysCount) || 0)),
+            createdAt: String(ann?.createdAt || '').slice(0, 60),
+            publishedAt: String(ann?.publishedAt || '').slice(0, 60),
+            updatedAt: serverTimestamp(),
+            updatedBy: user.uid,
+          });
+          okAnn += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Write failed';
+        }
+      }
+      if (okAnn === 0 && lastErr) {
+        errors += 1;
+        updateStep('Announcements → Cloud', 'error', lastErr);
+      } else {
+        updateStep('Announcements → Cloud', 'done', `${okAnn}/${annList.length} synced`);
+      }
+    }
+
+    return errors;
+  }
+
+  async function handleDownloadBackup(
+    includeSecrets = true,
+    includeMedia = true,
+    scope: 'full' | 'photos_arolinks' = 'full'
+  ) {
     setSaving(true);
     setErrorMsg(null);
+    setNotice(null);
     try {
-      const res = await adminFetch('/api/admin/backup');
+      const urlPath = `/api/admin/backup?scope=${scope}&includeSecrets=${includeSecrets ? '1' : '0'}&includeMedia=${includeMedia ? '1' : '0'}`;
+      const res = await adminFetch(urlPath);
       const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `raavankingx-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.download =
+        scope === 'photos_arolinks'
+          ? `raavankingx-photos-arolinks-${dateStr}.json`
+          : `raavankingx-recovery-kit-${dateStr}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      setNotice('Downloaded full portal JSON backup.');
+      const c = res?.counts || {};
+      if (scope === 'photos_arolinks') {
+        setNotice(
+          `Downloaded Photos + AroLinks Pack (${c.mediaAssets ?? 0} images, ${c.photoSlots ?? 0} photo slots, ${c.arolinksLinks ?? 0} AroLinks${c.hasApiToken ? ', API token included' : ''}).`
+        );
+      } else {
+        setNotice(
+          `Downloaded Recovery Kit (${c.mediaAssets ?? 0} images, ${c.audioAssets ?? 0} voice files, ${c.announcements ?? 0} announcements, ${c.customBooks ?? 0} books, ${c.accessKeys ?? 0} keys, ${c.arolinksLinks ?? 0} AroLinks${c.hasApiToken ? ', API token included' : ''}).`
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to download backup');
     } finally {
@@ -1839,17 +3057,192 @@ export function AdminPanel({
   async function handleRestoreBackup(jsonPayload: unknown) {
     setSaving(true);
     setErrorMsg(null);
+    setNotice(null);
+    const rawObj = jsonPayload && typeof jsonPayload === 'object' ? (jsonPayload as Record<string, unknown>) : null;
+    const innerObj =
+      rawObj?.backup && typeof rawObj.backup === 'object' ? (rawObj.backup as Record<string, unknown>) : rawObj;
+    const isPhotosOnlyGuess = innerObj?.scope === 'photos_arolinks' || rawObj?.scope === 'photos_arolinks';
+
+    const initialSteps: BackupPushStep[] = isPhotosOnlyGuess
+      ? [
+          { label: 'Server Restore', status: 'running', detail: 'Restoring photos, AroLinks API & Token...' },
+          { label: 'Logos & Images → Cloud', status: 'pending' },
+          { label: 'Site Settings → Cloud', status: 'pending' },
+          { label: 'AroLinks Gates → Cloud', status: 'pending' },
+        ]
+      : [
+          { label: 'Server Restore', status: 'running', detail: 'Restoring server config, voices, announcements, API token, keys & media...' },
+          { label: 'Logos & Images → Cloud', status: 'pending' },
+          { label: 'Site Settings → Cloud', status: 'pending' },
+          { label: 'Key Settings → Cloud', status: 'pending' },
+          { label: 'AroLinks Gates → Cloud', status: 'pending' },
+          { label: 'Custom Books/Mocks → Cloud', status: 'pending' },
+          { label: 'Blocked Devices → Cloud', status: 'pending' },
+          { label: 'Live Broadcast → Cloud', status: 'pending' },
+          { label: 'Voice Audio Files → Cloud', status: 'pending' },
+          { label: 'Voice Settings → Cloud', status: 'pending' },
+          { label: 'Announcements → Cloud', status: 'pending' },
+        ];
+    setPushProgress(initialSteps);
+
+    const updateStep = (label: string, status: BackupPushStep['status'], detail?: string) => {
+      setPushProgress((prev) => {
+        if (!prev.some((s) => s.label === label)) return prev;
+        return prev.map((step) =>
+          step.label === label ? { ...step, status, ...(detail !== undefined ? { detail } : {}) } : step
+        );
+      });
+    };
+
     try {
-      await adminFetch('/api/admin/restore', {
+      const restored = await adminFetch('/api/admin/restore', {
         method: 'POST',
         body: JSON.stringify(jsonPayload),
       });
+      const isPhotosOnly = restored?.scope === 'photos_arolinks' || isPhotosOnlyGuess;
+      const rc = restored?.restoredCounts || {};
+      updateStep(
+        'Server Restore',
+        'done',
+        isPhotosOnly
+          ? `${rc.mediaAssets ?? 0} images, ${rc.arolinksLinks ?? 0} AroLinks${rc.hasApiToken ? ', API token restored' : ''}`
+          : `${rc.mediaAssets ?? 0} images, ${rc.audioAssets ?? 0} voice files, ${rc.announcements ?? 0} announcements, ${rc.customBooks ?? 0} books, ${rc.accessKeys ?? 0} keys${rc.hasApiToken ? ', API token restored' : ''}`
+      );
+
+      const mirrorErrors = await pushSnapshotToFirestore(
+        isPhotosOnly
+          ? {
+              siteSettings: restored.siteSettings,
+              arolinksLinks: restored.arolinksLinks,
+              mediaAssets: restored.mediaAssets,
+            }
+          : {
+              siteSettings: restored.siteSettings,
+              keySettings: restored.keySettings,
+              arolinksLinks: restored.arolinksLinks,
+              customBooks: restored.customBooks,
+              blockedDevices: restored.blockedDevices,
+              liveBroadcast: restored.liveBroadcast,
+              announcements: restored.announcements,
+              voiceSettings: restored.voiceSettings,
+              mediaAssets: restored.mediaAssets,
+              audioAssets: restored.audioAssets,
+            },
+        updateStep
+      );
+
       dirtySiteRef.current = false;
-      dirtyKeyRef.current = false;
-      setNotice('Restored portal backup and broadcast updates to all connected visitors!');
-      await Promise.all([loadAdminWorkspace(), loadBooksWorkspace(), onConfigUpdated()]);
+      if (!isPhotosOnly) {
+        dirtyKeyRef.current = false;
+      }
+      if (mirrorErrors > 0) {
+        setErrorMsg(
+          `Server restored completely, but ${mirrorErrors} Cloud Firestore step(s) reported errors. Check the status checklist below.`
+        );
+      } else if (isPhotosOnly) {
+        setNotice(
+          'All uploaded photos, logo slots & AroLinks API URL/Token/Gates restored and pushed live to server + Cloud Firestore!'
+        );
+      } else {
+        setNotice(
+          'All settings, announcements, loading/key voices, audio files, images, books & keys restored and pushed live to server + Cloud Firestore!'
+        );
+      }
+      await Promise.all([loadAdminWorkspace(), loadBooksWorkspace(), loadShieldData(), onConfigUpdated()]);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to restore backup');
+      const msg = err instanceof Error ? err.message : 'Failed to restore backup';
+      updateStep('Server Restore', 'error', msg);
+      setErrorMsg(msg);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handlePushCurrentToCloud() {
+    if (!user) return;
+    setSaving(true);
+    setErrorMsg(null);
+    setNotice(null);
+    const initialSteps: BackupPushStep[] = [
+      { label: 'Logos & Images → Cloud', status: 'pending' },
+      { label: 'Site Settings → Cloud', status: 'pending' },
+      { label: 'Key Settings → Cloud', status: 'pending' },
+      { label: 'AroLinks Gates → Cloud', status: 'pending' },
+      { label: 'Custom Books/Mocks → Cloud', status: 'pending' },
+      { label: 'Blocked Devices → Cloud', status: 'pending' },
+      { label: 'Live Broadcast → Cloud', status: 'pending' },
+      { label: 'Voice Audio Files → Cloud', status: 'pending' },
+      { label: 'Voice Settings → Cloud', status: 'pending' },
+      { label: 'Announcements → Cloud', status: 'pending' },
+    ];
+    setPushProgress(initialSteps);
+
+    const updateStep = (label: string, status: BackupPushStep['status'], detail?: string) => {
+      setPushProgress((prev) =>
+        prev.map((step) => (step.label === label ? { ...step, status, ...(detail !== undefined ? { detail } : {}) } : step))
+      );
+    };
+
+    try {
+      let mediaAssets: Array<{ assetId: string; kind: string; mimeType: string; dataBase64: string }> = [];
+      let audioAssets: Array<{ audioId: string; ext: string; mimeType: string; dataBase64: string; sizeBytes?: number }> = [];
+      let announcements: AdminAnnouncementItem[] = [];
+      let voiceSettings: BackgroundVoiceSettings | null = null;
+      try {
+        const snap = await adminFetch('/api/admin/backup?includeSecrets=0&includeMedia=1');
+        const mapObj = snap?.backup?.mediaAssets;
+        if (mapObj && typeof mapObj === 'object' && !Array.isArray(mapObj)) {
+          mediaAssets = Object.values(mapObj) as Array<{
+            assetId: string;
+            kind: string;
+            mimeType: string;
+            dataBase64: string;
+          }>;
+        }
+        const audioObj = snap?.backup?.audioAssets;
+        if (audioObj && typeof audioObj === 'object' && !Array.isArray(audioObj)) {
+          audioAssets = Object.values(audioObj) as Array<{
+            audioId: string;
+            ext: string;
+            mimeType: string;
+            dataBase64: string;
+            sizeBytes?: number;
+          }>;
+        }
+        if (Array.isArray(snap?.backup?.announcements)) {
+          announcements = snap.backup.announcements as AdminAnnouncementItem[];
+        }
+        if (snap?.backup?.voiceSettings && typeof snap.backup.voiceSettings === 'object') {
+          voiceSettings = snap.backup.voiceSettings as BackgroundVoiceSettings;
+        }
+      } catch {
+        // proceed with mirroring live UI state even if media fetch fails
+      }
+
+      const mirrorErrors = await pushSnapshotToFirestore(
+        {
+          siteSettings: localSite,
+          keySettings: localKey,
+          arolinksLinks: links,
+          customBooks,
+          blockedDevices,
+          liveBroadcast,
+          announcements,
+          voiceSettings,
+          mediaAssets,
+          audioAssets,
+        },
+        updateStep
+      );
+
+      if (mirrorErrors > 0) {
+        setErrorMsg(`Cloud push finished with ${mirrorErrors} error(s). Review the checklist below.`);
+      } else {
+        setNotice('All live Admin data including Announcements, Voices & Audio Files pushed to Cloud Firestore!');
+      }
+      await onConfigUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to push live data to Cloud Firestore');
     } finally {
       setSaving(false);
     }
@@ -2108,12 +3501,18 @@ export function AdminPanel({
           {(
             [
               ['overview', 'Overview & Live'],
+              ['analytics', 'Live & Visits Analytics'],
+              ['announcements', 'Announcements & Voice'],
               ['branding', 'Themes, 7 Banners & Social'],
+              ['ads', 'Ads & AdSense'],
               ['keys', 'Advanced Key Manager'],
               ['arolinks', 'AroLinks Ad Settings'],
               ['free_access', 'Free Device Access'],
+              ['categories', 'Categories & Thumbnails'],
+              ['free_links', 'Free Mock Links'],
               ['content', 'Books & Mocks'],
               ['security', 'Team, Blocks & Backup'],
+              ['backup', 'Backup & Push All'],
               ['history', 'Sessions & Audit Logs'],
             ] as const
           ).map(([id, label]) => (
@@ -3322,6 +4721,29 @@ export function AdminPanel({
                   />
                 </div>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t rkx-border">
+                <p className="text-[11px] rkx-text-muted">
+                  Social Bar on Portal &amp; Activation Page is currently:{' '}
+                  <strong className={localSite.socialSectionEnabled ? 'text-emerald-500' : 'text-rose-500'}>
+                    {localSite.socialSectionEnabled ? 'ACTIVE (Visible)' : 'HIDDEN'}
+                  </strong>
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSaveSiteSettings(
+                      localSite,
+                      'Social Links updated live across Portal, Menu & Activation screen!'
+                    )
+                  }
+                  disabled={saving}
+                  className="inline-flex items-center gap-2 rounded-xl rkx-cta-primary px-5 py-2.5 text-xs font-bold"
+                >
+                  <Save className="h-4 w-4" />
+                  {saving ? 'Saving...' : 'Save & Publish Social Links'}
+                </button>
+              </div>
             </div>
 
             {/* Sequential Force Social Join Gate + Live Popup Preview */}
@@ -3579,6 +5001,31 @@ export function AdminPanel({
                   </div>
                   <TelegramGateModal siteSettings={localSite} onVerified={() => {}} previewMode />
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t rkx-border">
+                <p className="text-[11px] rkx-text-muted">
+                  Force Join Gate is{' '}
+                  <strong className={localSite.telegramGateEnabled ? 'text-emerald-500' : 'text-amber-500'}>
+                    {localSite.telegramGateEnabled ? 'ENABLED (Blocks portal until joined)' : 'OFF'}
+                  </strong>
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSaveSiteSettings(
+                      localSite,
+                      localSite.telegramGateEnabled
+                        ? 'Force Join Gate is NOW LIVE on the website!'
+                        : 'Join Gate settings saved & updated live!'
+                    )
+                  }
+                  disabled={saving}
+                  className="inline-flex items-center gap-2 rounded-xl rkx-cta-primary px-5 py-2.5 text-xs font-bold"
+                >
+                  <Save className="h-4 w-4" />
+                  {saving ? 'Publishing...' : 'Save & Publish Join Gate'}
+                </button>
               </div>
             </div>
 
@@ -4485,10 +5932,129 @@ export function AdminPanel({
                     Enter your AroLinks API URL and API Token. Saved strictly on the server.
                   </p>
                 </div>
-                {hasSavedToken && (
-                  <span className="font-mono-tabular text-xs text-emerald-600 dark:text-emerald-300">
-                    Saved Token: {tokenPreview}
-                  </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {vaultStatus === 'synced' && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 px-3 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Cloud Vault Synced
+                    </span>
+                  )}
+                  {vaultStatus === 'restoring' && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/15 border border-cyan-500/35 px-3 py-1 text-[11px] font-bold rkx-text-accent">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Restoring from Vault...
+                    </span>
+                  )}
+                  {vaultStatus === 'missing' && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 border border-amber-500/35 px-3 py-1 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                      Save once to lock in Cloud Vault
+                    </span>
+                  )}
+                  {vaultStatus === 'error' && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 border border-rose-500/35 px-3 py-1 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                      <XCircle className="h-3.5 w-3.5" />
+                      Cloud Vault Error
+                    </span>
+                  )}
+                  {hasSavedToken && (
+                    <span className="font-mono-tabular text-xs text-emerald-600 dark:text-emerald-300">
+                      Saved Token: {tokenPreview}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Live 3-Layer Persistence Health Monitor */}
+              <div className="rounded-2xl border rkx-border rkx-surface p-3.5 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+                  <div className="rounded-xl border rkx-border rkx-card-flat px-3 py-2">
+                    <p className="rkx-text-muted uppercase tracking-wider text-[10px] font-bold">Server Runtime</p>
+                    <p
+                      className={`mt-0.5 font-extrabold ${
+                        integration?.arolinksSource === 'env'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : integration?.arolinksSource === 'disk'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {integration?.arolinksSource === 'env'
+                        ? 'Permanent (Env Secret)'
+                        : integration?.arolinksSource === 'disk'
+                          ? 'Temporary (Resets on Restart)'
+                          : 'Not Loaded on Server'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border rkx-border rkx-card-flat px-3 py-2">
+                    <p className="rkx-text-muted uppercase tracking-wider text-[10px] font-bold">Cloud Vault Backup</p>
+                    <p
+                      className={`mt-0.5 font-extrabold ${
+                        vaultStatus === 'synced'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : vaultStatus === 'error'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {vaultStatus === 'synced'
+                        ? 'Backed Up (Admin Auto-Restore)'
+                        : vaultStatus === 'restoring'
+                          ? 'Auto-Restoring...'
+                          : vaultStatus === 'error'
+                            ? 'Sync Error'
+                            : 'Not Saved Yet'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border rkx-border rkx-card-flat px-3 py-2">
+                    <p className="rkx-text-muted uppercase tracking-wider text-[10px] font-bold">Signing Key</p>
+                    <p
+                      className={`mt-0.5 font-extrabold ${
+                        integration?.hasEnvSigningSecret
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {integration?.hasEnvSigningSecret ? 'Permanent (Env Secret)' : 'Auto-Managed (Resets on Restart)'}
+                    </p>
+                  </div>
+                </div>
+
+                {vaultError && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-300 font-semibold">
+                    Cloud Vault error: {vaultError}
+                  </p>
+                )}
+
+                {(!integration?.hasEnvUrl || !integration?.hasEnvToken || !integration?.hasEnvSigningSecret) && (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 space-y-2">
+                    <p className="text-[11px] rkx-text-primary leading-relaxed">
+                      <strong>Why it resets after restarts:</strong> Server disk clears automatically whenever the app sleeps, restarts, or republishes. Cloud Vault auto-restores when <em>you</em> open Admin Panel — to make Key Verification work <strong>forever with zero errors even when Admin Panel is closed</strong>, add these 3 secrets once in <strong>Settings → Secrets</strong>:
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {(
+                        [
+                          { name: 'AROLINKS_API_BASE_URL', ok: Boolean(integration?.hasEnvUrl) },
+                          { name: 'AROLINKS_API_TOKEN', ok: Boolean(integration?.hasEnvToken) },
+                          { name: 'KEY_SIGNING_SECRET', ok: Boolean(integration?.hasEnvSigningSecret) },
+                        ] as const
+                      ).map((sec) => (
+                        <button
+                          key={sec.name}
+                          type="button"
+                          onClick={() => void handleCopySecretName(sec.name)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[10px] font-mono-tabular font-bold transition-colors ${
+                            sec.ok
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'border-amber-500/40 bg-black/10 dark:bg-white/5 rkx-text-primary hover:opacity-85'
+                          }`}
+                        >
+                          {sec.ok ? <Check className="h-3 w-3" /> : copiedSecretName === sec.name ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                          {sec.name}
+                          {sec.ok ? ' (Set)' : copiedSecretName === sec.name ? ' (Copied)' : ''}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -4534,6 +6100,17 @@ export function AdminPanel({
                 >
                   Test Connection
                 </button>
+                {(vaultApiUrl || vaultStatus === 'synced') && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreAroLinksFromVault()}
+                    disabled={vaultStatus === 'restoring'}
+                    className="inline-flex items-center gap-1.5 rounded-xl border rkx-border rkx-surface-2 px-4 py-2.5 text-xs font-semibold rkx-text-primary"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restore from Cloud Vault
+                  </button>
+                )}
               </div>
             </form>
 
@@ -4852,6 +6429,53 @@ export function AdminPanel({
           </div>
         )}
 
+        {/* TAB: CATEGORIES, THUMBNAILS, LOGOS & LAYOUTS */}
+        {activeTab === 'categories' && (
+          <AdminCategoriesTab
+            categorySettings={categorySettings}
+            allBooks={[
+              ...customBooks.map((cb): CategoryCatalogBook => ({
+                id: cb.id,
+                name: cb.name,
+                subject: cb.subject,
+                isMockSeries: true,
+                coverImageUrl: cb.coverImageUrl,
+              })),
+              ...catalogBooks
+                .filter((cb) => !customBooks.some((x) => x.id === cb.id))
+                .map((cb): CategoryCatalogBook => ({
+                  id: cb.id,
+                  name: cb.name,
+                  subject: cb.subject,
+                  chapters: cb.chapters,
+                  questions: cb.questions,
+                  isMockSeries:
+                    cb.id.startsWith('spidy-') ||
+                    cb.id.startsWith('boe-') ||
+                    cb.id.startsWith('tb-') ||
+                    cb.id.startsWith('ankit-') ||
+                    Boolean((cb as { isMockSeries?: boolean }).isMockSeries),
+                })),
+            ]}
+            loadingBooks={loadingBooks}
+            saving={saving}
+            onRefreshBooks={loadBooksWorkspace}
+            onSave={handleSaveCategorySettings}
+            onUploadAsset={handleUploadCategoryAsset}
+          />
+        )}
+
+        {/* TAB: EXTERNAL FREE MOCK LINKS (RAUVANKINGX BRANDED HUB) */}
+        {activeTab === 'free_links' && (
+          <AdminExternalLinksTab
+            links={externalLinks}
+            brandName={localSite.brandName}
+            saving={saving}
+            onSave={handleSaveExternalLinks}
+            onUploadAsset={handleUploadCategoryAsset}
+          />
+        )}
+
         {/* TAB: CUSTOM BOOKS, MOCKS & CATALOG VISIBILITY */}
         {activeTab === 'content' && (
           <AdminContentTab
@@ -4868,21 +6492,65 @@ export function AdminPanel({
           />
         )}
 
-        {/* TAB: SECURITY, BLOCKS, TEAM & BACKUP */}
+        {/* TAB: GOOGLE ADSENSE & MONETIZATION STUDIO */}
+        {activeTab === 'ads' && (
+          <AdminAdsTab
+            localSite={localSite}
+            setLocalSite={setLocalSite}
+            saving={saving}
+            onSaveSite={handleSaveSiteSettings}
+          />
+        )}
+
+        {/* TAB: SECURITY, CLOUDFLARE SHIELD, BLOCKS, TEAM & BACKUP */}
         {activeTab === 'security' && (
           <AdminSecurityTab
             blockedDevices={blockedDevices}
             adminMembers={adminMembers}
             bootstrapEmails={bootstrapEmails}
+            shieldData={shieldData}
             saving={saving}
+            onRefreshShield={loadShieldData}
+            onSaveShield={handleSaveShield}
+            onUnbanShieldIp={handleUnbanShieldIp}
+            onResetShieldStats={handleResetShieldStats}
             onBlockDevice={handleBlockDevice}
             onUnblockDevice={handleUnblockDevice}
             onAddAdminMember={handleAddAdminMember}
             onRemoveAdminMember={handleRemoveAdminMember}
-            onDownloadBackup={handleDownloadBackup}
+            onDownloadBackup={() => handleDownloadBackup(true, true)}
             onRestoreBackup={handleRestoreBackup}
             onSyncRecordsToFirestore={handleSyncRecordsToFirestore}
           />
+        )}
+
+        {/* TAB: FULL BACKUP & ONE-CLICK PUSH CENTER */}
+        {activeTab === 'backup' && (
+          <AdminBackupTab
+            siteSettings={localSite}
+            keySettings={localKey}
+            arolinksLinks={links}
+            customBooks={customBooks}
+            keysCount={keys.length}
+            activationsCount={activations.length}
+            blockedCount={blockedDevices.length}
+            hasApiToken={hasSavedToken}
+            saving={saving}
+            pushProgress={pushProgress}
+            onDownloadBackup={handleDownloadBackup}
+            onImportAndPushAll={handleRestoreBackup}
+            onPushCurrentToCloud={handlePushCurrentToCloud}
+          />
+        )}
+
+        {/* TAB: ADVANCED LIVE & VISITS ANALYTICS */}
+        {activeTab === 'analytics' && (
+          <AdminAnalyticsTab adminFetch={adminFetch} />
+        )}
+
+        {/* TAB: ADVANCED ANNOUNCEMENTS & VOICE ALERTS */}
+        {activeTab === 'announcements' && (
+          <AdminAnnouncementsTab adminFetch={adminFetch} brandName={localSite.brandName} />
         )}
       </div>
     </div>

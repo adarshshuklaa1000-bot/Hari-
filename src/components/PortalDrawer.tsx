@@ -46,8 +46,8 @@ interface PortalDrawerProps {
   onChangeFontFamily: (font: SiteFontFamily) => void;
   onChangeFontScale: (scale: PortalFontScale) => void;
   onOpenAnnouncement?: () => void;
-  activeTab?: 'mocks' | 'library' | 'smart_mix' | 'history' | 'notes';
-  onSelectTab?: (tab: 'mocks' | 'library' | 'smart_mix' | 'history' | 'notes') => void;
+  activeTab?: 'mocks' | 'library' | 'smart_mix' | 'history' | 'notes' | 'leaderboard' | 'free_links';
+  onSelectTab?: (tab: 'mocks' | 'library' | 'smart_mix' | 'history' | 'notes' | 'leaderboard' | 'free_links') => void;
 }
 
 const FONT_OPTIONS: Array<{ id: SiteFontFamily; label: string; sample: string }> = [
@@ -326,8 +326,10 @@ export function PortalDrawer({
                   { id: 'mocks' as const, label: 'Full Mock Tests', desc: 'All SSC, Railway, Police & Banking series', icon: Trophy },
                   { id: 'library' as const, label: 'Books Question Bank', desc: 'All chapters & book sets', icon: BookOpen },
                   { id: 'smart_mix' as const, label: 'Smart Mix Builder', desc: 'Custom multi-book mixed test', icon: Zap },
+                  { id: 'leaderboard' as const, label: 'Ranks & Top Users', desc: 'Live ranks, scores & highest usage', icon: Trophy },
                   { id: 'history' as const, label: 'My Attempt Stats', desc: 'Score & accuracy history', icon: History },
                   { id: 'notes' as const, label: 'Study Notes', desc: 'Quick formulas & revisions', icon: Layers },
+                  { id: 'free_links' as const, label: 'Free Mock Links', desc: 'Curated free exam practice series', icon: ExternalLink },
                 ].map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;

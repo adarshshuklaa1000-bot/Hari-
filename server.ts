@@ -3,12 +3,16 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import vm from 'node:vm';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 import { getApp, getApps, initializeApp, type App as FirebaseAdminApp } from 'firebase-admin/app';
 import { getAppCheck } from 'firebase-admin/app-check';
 import { getAuth } from 'firebase-admin/auth';
+import JSZip from 'jszip';
 import { createServer as createViteServer } from 'vite';
+import { buildDefaultVerifiedFreeLinks } from './src/data/verifiedFreeLinks';
 
 dotenv.config();
 
@@ -181,7 +185,154 @@ export interface SiteConfig {
   ownerRole: string;
   ownerBio: string;
   ownerPhotoUrl: string;
+  adsenseEnabled?: boolean;
+  adsenseClientId?: string;
+  adsAutoAdsEnabled?: boolean;
+  adsTestMode?: boolean;
+  adsHideDuringMock?: boolean;
+  adsHideInAdmin?: boolean;
+  adsTxtContent?: string;
+  adsPlacements?: AdPlacementSlot[];
   updatedAt: string;
+}
+
+export type AdPlacementId =
+  | 'top_banner'
+  | 'in_feed'
+  | 'notes_reader'
+  | 'result_summary'
+  | 'footer_banner';
+
+export interface AdPlacementSlot {
+  id: AdPlacementId;
+  label: string;
+  enabled: boolean;
+  slotId: string;
+  format: 'auto' | 'horizontal' | 'rectangle' | 'fluid';
+  responsive: boolean;
+}
+
+const DEFAULT_AD_CLIENT_ID = 'ca-pub-1452811566711738';
+
+const DEFAULT_AD_PLACEMENTS: AdPlacementSlot[] = [
+  {
+    id: 'top_banner',
+    label: 'Top Portal Leaderboard',
+    enabled: true,
+    slotId: '',
+    format: 'horizontal',
+    responsive: true,
+  },
+  {
+    id: 'in_feed',
+    label: 'In-Feed Catalog Banner',
+    enabled: true,
+    slotId: '',
+    format: 'fluid',
+    responsive: true,
+  },
+  {
+    id: 'notes_reader',
+    label: 'Study Notes & PDF Reader Ad',
+    enabled: true,
+    slotId: '',
+    format: 'auto',
+    responsive: true,
+  },
+  {
+    id: 'result_summary',
+    label: 'Post-Test Score & Solutions Ad',
+    enabled: true,
+    slotId: '',
+    format: 'rectangle',
+    responsive: true,
+  },
+  {
+    id: 'footer_banner',
+    label: 'Portal Footer Banner',
+    enabled: true,
+    slotId: '',
+    format: 'horizontal',
+    responsive: true,
+  },
+];
+
+function sanitizeAdClientId(val: unknown, fallback = ''): string {
+  if (typeof val !== 'string') return fallback;
+  const cleaned = val.trim().slice(0, 40);
+  if (!cleaned) return '';
+  return /^ca-pub-\d{10,22}$/.test(cleaned) ? cleaned : fallback;
+}
+
+function sanitizeAdsTxt(val: unknown, fallback: string): string {
+  if (typeof val !== 'string') return fallback;
+  return val
+    .replace(/[<>]/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .slice(0, 40)
+    .join('\n')
+    .slice(0, 2000);
+}
+
+function sanitizeAdPlacements(raw: unknown, fallback: AdPlacementSlot[]): AdPlacementSlot[] {
+  if (!Array.isArray(raw)) return fallback;
+  const allowedIds = new Set<AdPlacementId>([
+    'top_banner',
+    'in_feed',
+    'notes_reader',
+    'result_summary',
+    'footer_banner',
+  ]);
+  const byId = new Map<AdPlacementId, AdPlacementSlot>();
+  for (const def of DEFAULT_AD_PLACEMENTS) {
+    byId.set(def.id, { ...def });
+  }
+  for (const item of raw.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' && allowedIds.has(obj.id as AdPlacementId)
+      ? (obj.id as AdPlacementId)
+      : null;
+    if (!id) continue;
+    const def = byId.get(id)!;
+    const rawSlot = typeof obj.slotId === 'string' ? obj.slotId.replace(/\D+/g, '').slice(0, 24) : def.slotId;
+    const fmt =
+      obj.format === 'horizontal' || obj.format === 'rectangle' || obj.format === 'fluid'
+        ? obj.format
+        : 'auto';
+    byId.set(id, {
+      id,
+      label: typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 80) : def.label,
+      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : def.enabled,
+      slotId: /^\d{6,24}$/.test(rawSlot) ? rawSlot : '',
+      format: fmt,
+      responsive: typeof obj.responsive === 'boolean' ? obj.responsive : true,
+    });
+  }
+  return DEFAULT_AD_PLACEMENTS.map((d) => byId.get(d.id) || { ...d });
+}
+
+function injectAdSenseIntoHead(html: string, site: SiteConfig): string {
+  // Strip any existing adsbygoogle verification scripts first to guarantee zero duplicates
+  const withoutExisting = html.replace(
+    /\s*<script\b[^>]*src=["']https:\/\/pagead2\.googlesyndication\.com\/pagead\/js\/adsbygoogle\.js[^"']*["'][^>]*>\s*<\/script>/gi,
+    ''
+  );
+  const enabled = site.adsenseEnabled !== false;
+  const clientId = sanitizeAdClientId(site.adsenseClientId, DEFAULT_AD_CLIENT_ID);
+  if (!enabled || !clientId) {
+    return withoutExisting;
+  }
+  const tag = `\n    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${clientId}" crossorigin="anonymous"></script>\n  </head>`;
+  return withoutExisting.replace(/<\/head>/i, tag);
+}
+
+function injectAntiProxyGuardIntoHtml(html: string, brandName: string, allowedHosts: string[]): string {
+  const safeBrand = JSON.stringify(String(brandName || 'RaavanKingX').slice(0, 80)).replace(/</g, '\\u003c');
+  const safeHosts = JSON.stringify(allowedHosts.slice(0, 16)).replace(/</g, '\\u003c');
+  const guardScript = `\n    <script>(function(){try{var h=(window.location.hostname||'').toLowerCase(),p=window.location.protocol,allowed=${safeHosts},b=${safeBrand};window.__RKX_ALLOWED_HOSTS__=allowed;function okHost(x){if(!x)return false;if(allowed.indexOf(x)!==-1)return true;return x==='localhost'||x==='127.0.0.1'||x==='0.0.0.0'||/\\.(run\\.app|ai\\.studio|googleusercontent\\.com)$/.test(x);}function block(msg){try{document.documentElement.innerHTML='<head><meta charset="utf-8"><title>Blocked</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#060914;color:#f8fafc;font-family:system-ui,sans-serif;text-align:center;padding:24px;"><div><h1 style="font-size:22px;margin:0 0 10px;color:#f87171;">Unauthorized Proxy / Mirror Blocked</h1><p id="rkx-blk-msg" style="font-size:14px;color:#94a3b8;max-width:420px;margin:0 auto;"></p></div></body>';var el=document.getElementById('rkx-blk-msg');if(el)el.textContent=msg;}catch(e){}}if(p==='file:'||p==='data:'||p==='blob:'||!okHost(h)){block('This copy of '+b+' is running on an unauthorized domain or proxy.');return;}if(window.top!==window.self){var okParent=false,anc=window.location.ancestorOrigins;if(anc&&anc.length>0){try{var topAnc=new URL(anc[anc.length-1]).hostname.toLowerCase();okParent=okHost(topAnc)||topAnc==='aistudio.google.com'||/\\.(google\\.com|googleusercontent\\.com)$/.test(topAnc);}catch(e){}}else if(document.referrer){try{var rh=new URL(document.referrer).hostname.toLowerCase();okParent=okHost(rh)||rh==='aistudio.google.com'||/\\.(google\\.com|googleusercontent\\.com)$/.test(rh);}catch(e){}}else{okParent=true;}if(!okParent){try{window.top.location.replace(window.location.href);}catch(e){block('Embedding '+b+' inside an external frame or proxy is blocked.');}}}}catch(e){}})();</script>\n  </head>`;
+  return html.replace(/<\/head>/i, guardScript);
 }
 
 export interface AroLinksLinkItem {
@@ -320,6 +471,30 @@ export interface LiveBroadcastState {
   publishedAt: string;
 }
 
+export interface SecurityShieldConfig {
+  enabled: boolean;
+  wafEnabled: boolean;
+  badBotBlockEnabled: boolean;
+  allowSearchBots: boolean;
+  underAttackMode: boolean;
+  rateLimitBurstPerMin: number;
+  autoBanMinutes: number;
+  turnstileEnabled: boolean;
+  turnstileSiteKey: string;
+  originLockEnabled: boolean;
+  antiProxyEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface ShieldThreatEvent {
+  id: string;
+  ip: string;
+  kind: 'WAF' | 'BAD_BOT' | 'SURGE' | 'ORIGIN_LOCK' | 'TURNSTILE' | 'AUTO_BAN' | 'PROXY';
+  reason: string;
+  path: string;
+  createdAt: string;
+}
+
 interface ServerStore {
   siteSettings: SiteConfig;
   keySettings: KeyConfig;
@@ -339,12 +514,342 @@ interface ServerStore {
   blockedDevices: Record<string, BlockedDeviceRecord>;
   adminMembers: Record<string, AdminMemberRecord>;
   liveBroadcast: LiveBroadcastState;
+  securityShield: SecurityShieldConfig;
+  trafficStats?: TrafficStatsState;
+  announcements?: AnnouncementRecord[];
+  voiceSettings?: BackgroundVoiceSettingsRecord;
+  leaderboardProfiles?: Record<string, LeaderboardProfileRecord>;
+  leaderboardAttempts?: LeaderboardAttemptRecord[];
+  categorySettings?: CategorySettingsRecord;
+  externalMockLinks?: ExternalMockLinkRecord[];
+  externalMockLinksCustomized?: boolean;
+}
+
+export interface ExamCategoryRecord {
+  id: string;
+  name: string;
+  description: string;
+  logoUrl: string;
+  thumbnailUrl: string;
+  layout: 'horizontal' | 'vertical';
+  enabled: boolean;
+  order: number;
+  bookIds: string[];
+}
+
+export interface BookMetaOverrideRecord {
+  thumbnailUrl?: string;
+  logoUrl?: string;
+}
+
+export interface CategorySettingsRecord {
+  gateEnabled: boolean;
+  pickerLayout: 'horizontal' | 'vertical';
+  defaultExamLayout: 'horizontal' | 'vertical';
+  categories: ExamCategoryRecord[];
+  bookMetaOverrides: Record<string, BookMetaOverrideRecord>;
+  updatedAt: string;
+}
+
+function defaultCategorySettings(): CategorySettingsRecord {
+  return {
+    gateEnabled: false,
+    pickerLayout: 'horizontal',
+    defaultExamLayout: 'horizontal',
+    categories: [],
+    bookMetaOverrides: {},
+    updatedAt: '1970-01-01T00:00:00.000Z',
+  };
+}
+
+export interface ExternalMockLinkRecord {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  url: string;
+  logoUrl: string;
+  thumbnailUrl: string;
+  badgeText: string;
+  layoutOrder: number;
+  enabled: boolean;
+  updatedAt: string;
+}
+
+function sanitizeSafeHttpOnlyUrl(raw: unknown, maxLen = 500): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.replace(/[\r\n\t]+/g, '').trim().slice(0, maxLen);
+  if (!/^https?:\/\/[^\s]+$/i.test(trimmed)) return '';
+  if (/^javascript:|^data:|^vbscript:/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function sanitizeSafeMediaOrEmpty(raw: unknown, maxLen = 500): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.replace(/[\r\n\t]+/g, '').trim().slice(0, maxLen);
+  if (!trimmed) return '';
+  if (/^\/([^/\s]\S*)?$|^https?:\/\/\S+$/i.test(trimmed)) return trimmed;
+  return '';
+}
+
+function sanitizeExternalMockLinks(raw: unknown): ExternalMockLinkRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: ExternalMockLinkRecord[] = [];
+  for (let i = 0; i < raw.length && out.length < 100; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const url = sanitizeSafeHttpOnlyUrl(obj.url, 500);
+    if (!url) continue;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) : '';
+    const id = rawId && !seen.has(rawId) ? rawId : `ext_${Date.now().toString(36)}_${i}`;
+    seen.add(id);
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 100) : 'Free Mock Test';
+    const category = typeof obj.category === 'string' && obj.category.trim() ? obj.category.trim().slice(0, 60) : 'General';
+    out.push({
+      id,
+      title,
+      category,
+      description: typeof obj.description === 'string' ? obj.description.trim().slice(0, 240) : '',
+      url,
+      logoUrl: sanitizeSafeMediaOrEmpty(obj.logoUrl, 500),
+      thumbnailUrl: sanitizeSafeMediaOrEmpty(obj.thumbnailUrl, 500),
+      badgeText: typeof obj.badgeText === 'string' ? obj.badgeText.trim().slice(0, 32) : 'FREE',
+      layoutOrder: Math.max(0, Math.min(1000, Math.floor(Number(obj.layoutOrder ?? i) || i))),
+      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+      updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString(),
+    });
+  }
+  return out.sort((a, b) => a.layoutOrder - b.layoutOrder);
+}
+
+interface LeaderboardDailyBucket {
+  mocks: number;
+  questions: number;
+  correct: number;
+  wrong: number;
+  score: number;
+  usageSeconds: number;
+}
+
+interface LeaderboardProfileRecord {
+  playerId: string;
+  playerTag: string;
+  deviceIdHash: string;
+  displayName: string;
+  avatarColor: string;
+  isPublic: boolean;
+  totalMocks: number;
+  totalQuestions: number;
+  totalCorrect: number;
+  totalWrong: number;
+  totalScore: number;
+  bestScore: number;
+  avgAccuracy: number;
+  totalUsageSeconds: number;
+  currentStreak: number;
+  longestStreak: number;
+  activeDays: number;
+  lastActiveDateIst: string;
+  dailyBuckets: Record<string, LeaderboardDailyBucket>;
+  rankScore: number;
+  lastActiveAt: string;
+  lastHeartbeatMs?: number;
+  lastAttemptMs?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface LeaderboardAttemptRecord {
+  id: string;
+  playerId: string;
+  displayName: string;
+  avatarColor: string;
+  testTitle: string;
+  source: 'book' | 'recent' | 'smart_mix' | 'html_mock';
+  mode: string;
+  total: number;
+  correct: number;
+  wrong: number;
+  skipped: number;
+  score: number;
+  maxScore: number;
+  accuracy: number;
+  durationSec: number;
+  submittedAt: string;
+}
+
+interface BackgroundVoiceSlotRecord {
+  enabled: boolean;
+  audioUrl: string;
+  audioMimeType: string;
+  audioFileName: string;
+  audioDurationSec: number;
+  volume: number;
+  loop: boolean;
+  playOnceOnly?: boolean;
+  continueAfterScreen?: boolean;
+  updatedAt: string;
+}
+
+interface BackgroundVoiceSettingsRecord {
+  loadingVoice: BackgroundVoiceSlotRecord;
+  keyVerifyVoice: BackgroundVoiceSlotRecord;
+  updatedAt: string;
+}
+
+function defaultVoiceSlot(): BackgroundVoiceSlotRecord {
+  return {
+    enabled: false,
+    audioUrl: '',
+    audioMimeType: '',
+    audioFileName: '',
+    audioDurationSec: 0,
+    volume: 100,
+    loop: false,
+    playOnceOnly: true,
+    continueAfterScreen: true,
+    updatedAt: '',
+  };
+}
+
+function defaultVoiceSettings(): BackgroundVoiceSettingsRecord {
+  return {
+    loadingVoice: { ...defaultVoiceSlot(), loop: false, playOnceOnly: true, continueAfterScreen: true },
+    keyVerifyVoice: { ...defaultVoiceSlot(), loop: false, playOnceOnly: true, continueAfterScreen: false },
+    updatedAt: '',
+  };
+}
+
+function sanitizeVoiceSlot(raw: unknown, fallback: BackgroundVoiceSlotRecord): BackgroundVoiceSlotRecord {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const o = raw as Record<string, unknown>;
+  const audioUrlRaw = typeof o.audioUrl === 'string' ? o.audioUrl.trim() : fallback.audioUrl;
+  const audioUrl = audioUrlRaw && isSafeStoredUrl(audioUrlRaw, true) ? audioUrlRaw.slice(0, 500) : '';
+  const volRaw = Number(o.volume);
+  const volume = Number.isFinite(volRaw) ? Math.max(0, Math.min(100, Math.round(volRaw))) : fallback.volume;
+  const playOnceOnly =
+    typeof o.playOnceOnly === 'boolean' ? o.playOnceOnly : fallback.playOnceOnly !== false;
+  const loop = playOnceOnly ? false : typeof o.loop === 'boolean' ? o.loop : fallback.loop;
+  return {
+    enabled: typeof o.enabled === 'boolean' ? o.enabled : fallback.enabled,
+    audioUrl,
+    audioMimeType: typeof o.audioMimeType === 'string' ? o.audioMimeType.trim().slice(0, 60) : fallback.audioMimeType,
+    audioFileName: typeof o.audioFileName === 'string' ? o.audioFileName.trim().slice(0, 120) : fallback.audioFileName,
+    audioDurationSec:
+      o.audioDurationSec !== undefined
+        ? Math.max(0, Math.min(3600, Math.floor(Number(o.audioDurationSec) || 0)))
+        : fallback.audioDurationSec,
+    volume,
+    loop,
+    playOnceOnly,
+    continueAfterScreen:
+      typeof o.continueAfterScreen === 'boolean' ? o.continueAfterScreen : fallback.continueAfterScreen,
+    updatedAt: typeof o.updatedAt === 'string' ? o.updatedAt.slice(0, 60) : fallback.updatedAt,
+  };
+}
+
+type AnnouncementPriority = 'urgent' | 'warning' | 'info' | 'success';
+
+interface AnnouncementRecord {
+  id: string;
+  title: string;
+  message: string;
+  priority: AnnouncementPriority;
+  blinkFast: boolean;
+  autoPopup: boolean;
+  dismissible: boolean;
+  closeDelaySeconds: number;
+  imageUrl: string;
+  audioUrl: string;
+  audioMimeType: string;
+  audioDurationSec: number;
+  audioFileName: string;
+  autoPlayAudio: boolean;
+  ctaLabel: string;
+  ctaUrl: string;
+  active: boolean;
+  pinned: boolean;
+  expiresAt: string;
+  likesCount: number;
+  likedDeviceIds: string[];
+  viewsCount: number;
+  audioPlaysCount: number;
+  createdAt: string;
+  updatedAt: string;
+  publishedAt: string;
+  createdBy: string;
+}
+
+interface TrafficVisitLog {
+  id: string;
+  deviceId: string;
+  view: string;
+  userAgentShort: string;
+  deviceType: 'mobile' | 'desktop' | 'tablet';
+  browser: string;
+  os: string;
+  startedAt: string;
+  lastSeenAt: string;
+  durationSec: number;
+  isReturning: boolean;
+  activated: boolean;
+}
+
+interface TrafficDailyBucket {
+  visits: number;
+  uniqueCount: number;
+  peakOnline: number;
+}
+
+interface TrafficStatsState {
+  totalVisits: number;
+  totalUniqueVisitors: number;
+  knownDeviceIds: string[];
+  todayDate: string;
+  todayUniqueDeviceIds: string[];
+  hourlyToday: Record<string, number>;
+  dailyBuckets: Record<string, TrafficDailyBucket>;
+  peakOnline: number;
+  peakOnlineAt: string;
+  deviceBreakdown: { mobile: number; desktop: number; tablet: number };
+  browserBreakdown: Record<string, number>;
+  osBreakdown: Record<string, number>;
+  recentVisits: TrafficVisitLog[];
+}
+
+function getIstDateKey(ms = Date.now()): string {
+  return new Date(ms + 5.5 * 3600_000).toISOString().slice(0, 10);
+}
+
+function getIstHourKey(ms = Date.now()): string {
+  return new Date(ms + 5.5 * 3600_000).toISOString().slice(11, 13);
+}
+
+function defaultTrafficStats(): TrafficStatsState {
+  return {
+    totalVisits: 0,
+    totalUniqueVisitors: 0,
+    knownDeviceIds: [],
+    todayDate: getIstDateKey(),
+    todayUniqueDeviceIds: [],
+    hourlyToday: {},
+    dailyBuckets: {},
+    peakOnline: 0,
+    peakOnlineAt: '',
+    deviceBreakdown: { mobile: 0, desktop: 0, tablet: 0 },
+    browserBreakdown: {},
+    osBreakdown: {},
+    recentVisits: [],
+  };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_FILE = path.join(DATA_DIR, 'raavankingx-store.json');
 
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const AUDIO_DIR = path.join(DATA_DIR, 'audio');
 
 function defaultStore(): ServerStore {
   const now = new Date().toISOString();
@@ -369,15 +874,15 @@ function defaultStore(): ServerStore {
       maintenanceMessage:
         'RaavanKingX Study & Mock Test Portal is currently undergoing scheduled maintenance. Please check back shortly or join our Telegram channel for live updates.',
       announcementEnabled: true,
-      announcementTitle: 'SSC & Railway 2026 Full Mock Series Live',
+      announcementTitle: 'SSC, Railway, Banking & Topic Mock Series Live',
       announcementBody:
-        'Complete chapter-wise PYQ compendiums, Black Book vocabulary decks, and timed CBT mock tests are unlocked after key activation.',
+        'All chapter-wise PYQ compendiums, Black Book vocabulary decks, BookOfExams mocks, and Testbook MCQ banks are 100% free with direct access.',
       announcementImageUrl: '',
       announcementBlink: false,
       announcementStyle: 'cyan',
       announcementPublishedAt: now,
       telegramEnabled: true,
-      telegramGateEnabled: true,
+      telegramGateEnabled: false,
       telegramGateSeconds: 5,
       telegramChannelName: 'RaavanKingX Official',
       telegramUrl: 'https://t.me/raavankingx',
@@ -396,13 +901,21 @@ function defaultStore(): ServerStore {
       ownerRole: 'Founder & Lead Developer',
       ownerBio: 'Building next-gen study compendiums and authentic CBT exam simulators for competitive aspirants.',
       ownerPhotoUrl: '',
+      adsenseEnabled: true,
+      adsenseClientId: DEFAULT_AD_CLIENT_ID,
+      adsAutoAdsEnabled: true,
+      adsTestMode: false,
+      adsHideDuringMock: true,
+      adsHideInAdmin: true,
+      adsTxtContent: `google.com, ${DEFAULT_AD_CLIENT_ID.replace(/^ca-/, '')}, DIRECT, f08c47fec0942fa0`,
+      adsPlacements: DEFAULT_AD_PLACEMENTS.map((p) => ({ ...p })),
       updatedAt: '1970-01-01T00:00:00.000Z',
     },
     keySettings: {
-      arolinksEnabled: true,
-      keyGenerationEnabled: true,
-      keyVerificationRequired: true,
-      botProtectionEnabled: true,
+      arolinksEnabled: false,
+      keyGenerationEnabled: false,
+      keyVerificationRequired: false,
+      botProtectionEnabled: false,
       adPageCount: 2,
       defaultDurationDays: 7,
       customDurationDays: 14,
@@ -449,6 +962,31 @@ function defaultStore(): ServerStore {
       active: false,
       publishedAt: now,
     },
+    securityShield: {
+      enabled: true,
+      wafEnabled: true,
+      badBotBlockEnabled: true,
+      allowSearchBots: true,
+      underAttackMode: false,
+      rateLimitBurstPerMin: 240,
+      autoBanMinutes: 15,
+      turnstileEnabled: false,
+      turnstileSiteKey: '',
+      originLockEnabled: false,
+      antiProxyEnabled: true,
+      updatedAt: now,
+    },
+    trafficStats: defaultTrafficStats(),
+    announcements: [],
+    voiceSettings: defaultVoiceSettings(),
+    leaderboardProfiles: {},
+    leaderboardAttempts: [],
+    categorySettings: defaultCategorySettings(),
+    externalMockLinks: buildDefaultVerifiedFreeLinks().map((item) => ({
+      ...item,
+      updatedAt: now,
+    })),
+    externalMockLinksCustomized: false,
   };
 }
 
@@ -485,6 +1023,37 @@ function decryptSecret(blob: string | undefined): string {
   }
 }
 
+let arolinksTokenDecryptFailed = false;
+
+function normalizeAroLinksSecret(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned.replace(/[\r\n\t]+/g, '').slice(0, 500);
+}
+
+function normalizeAroLinksUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  cleaned = cleaned.replace(/[\r\n\t]+/g, '');
+  if (!cleaned) return '';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+  return cleaned.slice(0, 500);
+}
+
 function loadStore(): ServerStore {
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -495,14 +1064,24 @@ function loadStore(): ServerStore {
       const parsed = JSON.parse(raw) as Partial<ServerStore>;
       const base = defaultStore();
       const decryptedToken = decryptSecret(parsed.arolinksConfig?.apiTokenEncrypted);
-      const loadedToken = (decryptedToken || parsed.arolinksConfig?.apiToken || '').trim();
+      const decryptFailed = Boolean(
+        !decryptedToken && parsed.arolinksConfig?.apiTokenEncrypted && !parsed.arolinksConfig?.apiToken
+      );
+      if (decryptFailed) {
+        arolinksTokenDecryptFailed = true;
+        securityLog('WARN', 'AROLINKS_TOKEN_DECRYPT_FAILED', {
+          message: 'Saved encrypted AroLinks token could not be decrypted (signing key changed after restart). Admin Cloud Vault auto-restore will recover it.',
+        });
+      }
+      const loadedToken = normalizeAroLinksSecret(decryptedToken || parsed.arolinksConfig?.apiToken || '');
+      const loadedUrl = normalizeAroLinksUrl(parsed.arolinksConfig?.apiUrl || '');
       return {
         siteSettings: { ...base.siteSettings, ...parsed.siteSettings },
         keySettings: { ...base.keySettings, ...parsed.keySettings },
         arolinksConfig: {
-          apiUrl: (parsed.arolinksConfig?.apiUrl || '').trim(),
+          apiUrl: loadedUrl,
           apiToken: loadedToken,
-          apiTokenEncrypted: parsed.arolinksConfig?.apiTokenEncrypted || '',
+          apiTokenEncrypted: decryptFailed ? '' : (parsed.arolinksConfig?.apiTokenEncrypted || ''),
         },
         arolinksLinks: Array.isArray(parsed.arolinksLinks) ? parsed.arolinksLinks : base.arolinksLinks,
         sessions: parsed.sessions || {},
@@ -533,6 +1112,200 @@ function loadStore(): ServerStore {
                     : base.liveBroadcast.publishedAt,
               }
             : base.liveBroadcast,
+        securityShield: {
+          ...base.securityShield,
+          ...(parsed.securityShield && typeof parsed.securityShield === 'object'
+            ? {
+                enabled:
+                  typeof parsed.securityShield.enabled === 'boolean'
+                    ? parsed.securityShield.enabled
+                    : base.securityShield.enabled,
+                wafEnabled:
+                  typeof parsed.securityShield.wafEnabled === 'boolean'
+                    ? parsed.securityShield.wafEnabled
+                    : base.securityShield.wafEnabled,
+                badBotBlockEnabled:
+                  typeof parsed.securityShield.badBotBlockEnabled === 'boolean'
+                    ? parsed.securityShield.badBotBlockEnabled
+                    : base.securityShield.badBotBlockEnabled,
+                allowSearchBots:
+                  typeof parsed.securityShield.allowSearchBots === 'boolean'
+                    ? parsed.securityShield.allowSearchBots
+                    : base.securityShield.allowSearchBots,
+                underAttackMode:
+                  typeof parsed.securityShield.underAttackMode === 'boolean'
+                    ? parsed.securityShield.underAttackMode
+                    : base.securityShield.underAttackMode,
+                rateLimitBurstPerMin:
+                  typeof parsed.securityShield.rateLimitBurstPerMin === 'number' &&
+                  parsed.securityShield.rateLimitBurstPerMin >= 20 &&
+                  parsed.securityShield.rateLimitBurstPerMin <= 2000
+                    ? Math.floor(parsed.securityShield.rateLimitBurstPerMin)
+                    : base.securityShield.rateLimitBurstPerMin,
+                autoBanMinutes:
+                  typeof parsed.securityShield.autoBanMinutes === 'number' &&
+                  parsed.securityShield.autoBanMinutes >= 1 &&
+                  parsed.securityShield.autoBanMinutes <= 1440
+                    ? Math.floor(parsed.securityShield.autoBanMinutes)
+                    : base.securityShield.autoBanMinutes,
+                turnstileEnabled:
+                  typeof parsed.securityShield.turnstileEnabled === 'boolean'
+                    ? parsed.securityShield.turnstileEnabled
+                    : base.securityShield.turnstileEnabled,
+                turnstileSiteKey:
+                  typeof parsed.securityShield.turnstileSiteKey === 'string'
+                    ? parsed.securityShield.turnstileSiteKey.trim().slice(0, 120)
+                    : base.securityShield.turnstileSiteKey,
+                originLockEnabled:
+                  typeof parsed.securityShield.originLockEnabled === 'boolean'
+                    ? parsed.securityShield.originLockEnabled
+                    : base.securityShield.originLockEnabled,
+                antiProxyEnabled:
+                  typeof parsed.securityShield.antiProxyEnabled === 'boolean'
+                    ? parsed.securityShield.antiProxyEnabled
+                    : base.securityShield.antiProxyEnabled,
+                updatedAt:
+                  typeof parsed.securityShield.updatedAt === 'string'
+                    ? parsed.securityShield.updatedAt
+                    : base.securityShield.updatedAt,
+              }
+            : {}),
+        },
+        trafficStats:
+          parsed.trafficStats && typeof parsed.trafficStats === 'object'
+            ? {
+                ...defaultTrafficStats(),
+                totalVisits:
+                  typeof parsed.trafficStats.totalVisits === 'number' && parsed.trafficStats.totalVisits >= 0
+                    ? Math.floor(parsed.trafficStats.totalVisits)
+                    : 0,
+                totalUniqueVisitors:
+                  typeof parsed.trafficStats.totalUniqueVisitors === 'number' &&
+                  parsed.trafficStats.totalUniqueVisitors >= 0
+                    ? Math.floor(parsed.trafficStats.totalUniqueVisitors)
+                    : 0,
+                knownDeviceIds: Array.isArray(parsed.trafficStats.knownDeviceIds)
+                  ? parsed.trafficStats.knownDeviceIds.filter((s): s is string => typeof s === 'string').slice(-5000)
+                  : [],
+                todayDate:
+                  typeof parsed.trafficStats.todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.trafficStats.todayDate)
+                    ? parsed.trafficStats.todayDate
+                    : getIstDateKey(),
+                todayUniqueDeviceIds: Array.isArray(parsed.trafficStats.todayUniqueDeviceIds)
+                  ? parsed.trafficStats.todayUniqueDeviceIds.filter((s): s is string => typeof s === 'string').slice(-5000)
+                  : [],
+                hourlyToday:
+                  parsed.trafficStats.hourlyToday && typeof parsed.trafficStats.hourlyToday === 'object'
+                    ? parsed.trafficStats.hourlyToday
+                    : {},
+                dailyBuckets:
+                  parsed.trafficStats.dailyBuckets && typeof parsed.trafficStats.dailyBuckets === 'object'
+                    ? parsed.trafficStats.dailyBuckets
+                    : {},
+                peakOnline:
+                  typeof parsed.trafficStats.peakOnline === 'number' && parsed.trafficStats.peakOnline >= 0
+                    ? Math.floor(parsed.trafficStats.peakOnline)
+                    : 0,
+                peakOnlineAt:
+                  typeof parsed.trafficStats.peakOnlineAt === 'string' ? parsed.trafficStats.peakOnlineAt : '',
+                deviceBreakdown:
+                  parsed.trafficStats.deviceBreakdown && typeof parsed.trafficStats.deviceBreakdown === 'object'
+                    ? {
+                        mobile: Math.max(0, Math.floor(Number(parsed.trafficStats.deviceBreakdown.mobile) || 0)),
+                        desktop: Math.max(0, Math.floor(Number(parsed.trafficStats.deviceBreakdown.desktop) || 0)),
+                        tablet: Math.max(0, Math.floor(Number(parsed.trafficStats.deviceBreakdown.tablet) || 0)),
+                      }
+                    : { mobile: 0, desktop: 0, tablet: 0 },
+                browserBreakdown:
+                  parsed.trafficStats.browserBreakdown && typeof parsed.trafficStats.browserBreakdown === 'object'
+                    ? parsed.trafficStats.browserBreakdown
+                    : {},
+                osBreakdown:
+                  parsed.trafficStats.osBreakdown && typeof parsed.trafficStats.osBreakdown === 'object'
+                    ? parsed.trafficStats.osBreakdown
+                    : {},
+                recentVisits: Array.isArray(parsed.trafficStats.recentVisits)
+                  ? parsed.trafficStats.recentVisits.slice(0, 60)
+                  : [],
+              }
+            : defaultTrafficStats(),
+        announcements: Array.isArray(parsed.announcements)
+          ? parsed.announcements
+              .filter((a): a is AnnouncementRecord => Boolean(a && typeof a === 'object' && typeof a.id === 'string'))
+              .slice(0, 100)
+          : [],
+        voiceSettings: (() => {
+          const def = defaultVoiceSettings();
+          const vs = (parsed as { voiceSettings?: Record<string, unknown> }).voiceSettings;
+          if (!vs || typeof vs !== 'object') return def;
+          return {
+            loadingVoice: sanitizeVoiceSlot(vs.loadingVoice, def.loadingVoice),
+            keyVerifyVoice: sanitizeVoiceSlot(vs.keyVerifyVoice, def.keyVerifyVoice),
+            updatedAt: typeof vs.updatedAt === 'string' ? vs.updatedAt : '',
+          };
+        })(),
+        leaderboardProfiles: (() => {
+          const raw = (parsed as { leaderboardProfiles?: unknown }).leaderboardProfiles;
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+          const out: Record<string, LeaderboardProfileRecord> = {};
+          const entries = Object.entries(raw as Record<string, unknown>).slice(0, 5000);
+          for (const [k, v] of entries) {
+            if (!v || typeof v !== 'object') continue;
+            const rec = v as Partial<LeaderboardProfileRecord>;
+            if (typeof rec.playerId !== 'string' || !/^[a-zA-Z0-9_-]{4,128}$/.test(rec.playerId)) continue;
+            if (typeof rec.displayName !== 'string' || rec.displayName.trim().length < 2) continue;
+            out[k] = {
+              playerId: rec.playerId,
+              playerTag: typeof rec.playerTag === 'string' ? rec.playerTag.slice(0, 32) : `RKX-${rec.playerId.slice(-4).toUpperCase()}`,
+              deviceIdHash: typeof rec.deviceIdHash === 'string' ? rec.deviceIdHash : '',
+              displayName: rec.displayName.trim().slice(0, 40),
+              avatarColor: typeof rec.avatarColor === 'string' ? rec.avatarColor.slice(0, 24) : '#06b6d4',
+              isPublic: rec.isPublic !== false,
+              totalMocks: Math.max(0, Math.floor(Number(rec.totalMocks) || 0)),
+              totalQuestions: Math.max(0, Math.floor(Number(rec.totalQuestions) || 0)),
+              totalCorrect: Math.max(0, Math.floor(Number(rec.totalCorrect) || 0)),
+              totalWrong: Math.max(0, Math.floor(Number(rec.totalWrong) || 0)),
+              totalScore: Number.isFinite(Number(rec.totalScore)) ? Number(rec.totalScore) : 0,
+              bestScore: Number.isFinite(Number(rec.bestScore)) ? Number(rec.bestScore) : 0,
+              avgAccuracy: Math.max(0, Math.min(100, Math.round(Number(rec.avgAccuracy) || 0))),
+              totalUsageSeconds: Math.max(0, Math.floor(Number(rec.totalUsageSeconds) || 0)),
+              currentStreak: Math.max(0, Math.floor(Number(rec.currentStreak) || 0)),
+              longestStreak: Math.max(0, Math.floor(Number(rec.longestStreak) || 0)),
+              activeDays: Math.max(0, Math.floor(Number(rec.activeDays) || 0)),
+              lastActiveDateIst: typeof rec.lastActiveDateIst === 'string' ? rec.lastActiveDateIst.slice(0, 16) : '',
+              dailyBuckets: rec.dailyBuckets && typeof rec.dailyBuckets === 'object' && !Array.isArray(rec.dailyBuckets) ? rec.dailyBuckets : {},
+              rankScore: Math.max(0, Math.round(Number(rec.rankScore) || 0)),
+              lastActiveAt: typeof rec.lastActiveAt === 'string' ? rec.lastActiveAt : new Date().toISOString(),
+              createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+              updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+            };
+          }
+          return out;
+        })(),
+        leaderboardAttempts: Array.isArray((parsed as { leaderboardAttempts?: unknown }).leaderboardAttempts)
+          ? ((parsed as { leaderboardAttempts: LeaderboardAttemptRecord[] }).leaderboardAttempts)
+              .filter((a) => Boolean(a && typeof a === 'object' && typeof a.id === 'string' && typeof a.playerId === 'string'))
+              .slice(0, 400)
+          : [],
+        categorySettings: sanitizeCategorySettings((parsed as { categorySettings?: unknown }).categorySettings),
+        ...(() => {
+          const customized = Boolean((parsed as { externalMockLinksCustomized?: unknown }).externalMockLinksCustomized);
+          const loaded = sanitizeExternalMockLinks((parsed as { externalMockLinks?: unknown }).externalMockLinks);
+          if (!customized) {
+            const nowIso = new Date().toISOString();
+            return {
+              externalMockLinks: buildDefaultVerifiedFreeLinks().map((item) => ({
+                ...item,
+                updatedAt: nowIso,
+              })),
+              externalMockLinksCustomized: false,
+            };
+          }
+          return {
+            externalMockLinks: loaded,
+            externalMockLinksCustomized: customized,
+          };
+        })(),
       };
     }
   } catch {
@@ -583,6 +1356,73 @@ function withTransaction<T>(fn: (draft: ServerStore) => Promise<T> | T): Promise
 // ---------------------------------------------------------------------------
 // Security Helpers: Validation, SSRF Guard, Rate Limiter, App Check, Auth
 // ---------------------------------------------------------------------------
+
+function sanitizeCategorySettings(raw: unknown): CategorySettingsRecord {
+  const base = defaultCategorySettings();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const obj = raw as Record<string, unknown>;
+  const safeAssetUrl = (val: unknown): string => {
+    if (typeof val !== 'string') return '';
+    const trimmed = val.trim().slice(0, 500);
+    if (!trimmed) return '';
+    if (/^\/(api\/media|uploads|assets)\/[a-zA-Z0-9._/-]+$/.test(trimmed)) return trimmed;
+    if (/^https?:\/\/\S+$/i.test(trimmed)) return trimmed;
+    return '';
+  };
+  const categories: ExamCategoryRecord[] = Array.isArray(obj.categories)
+    ? obj.categories
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)))
+        .slice(0, 40)
+        .map((c, idx): ExamCategoryRecord => ({
+          id: sanitizeId(c.id, 80) || `cat_${idx + 1}`,
+          name: typeof c.name === 'string' ? c.name.trim().slice(0, 60) : `Category ${idx + 1}`,
+          description: typeof c.description === 'string' ? c.description.trim().slice(0, 180) : '',
+          logoUrl: safeAssetUrl(c.logoUrl),
+          thumbnailUrl: safeAssetUrl(c.thumbnailUrl),
+          layout: c.layout === 'vertical' ? 'vertical' : 'horizontal',
+          enabled: typeof c.enabled === 'boolean' ? c.enabled : true,
+          order: typeof c.order === 'number' && Number.isFinite(c.order) ? Math.floor(c.order) : idx,
+          bookIds: Array.isArray(c.bookIds)
+            ? Array.from(
+                new Set(
+                  c.bookIds
+                    .map((id) => sanitizeId(id, 128))
+                    .filter((id): id is string => Boolean(id))
+                )
+              ).slice(0, 200)
+            : [],
+        }))
+        .filter((c) => c.name.length > 0)
+        .sort((a, b) => a.order - b.order)
+    : [];
+
+  const bookMetaOverrides: Record<string, BookMetaOverrideRecord> = {};
+  if (obj.bookMetaOverrides && typeof obj.bookMetaOverrides === 'object' && !Array.isArray(obj.bookMetaOverrides)) {
+    const entries = Object.entries(obj.bookMetaOverrides as Record<string, unknown>).slice(0, 250);
+    for (const [rawBookId, rawMeta] of entries) {
+      const bookId = sanitizeId(rawBookId, 128);
+      if (!bookId || !rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) continue;
+      const meta = rawMeta as Record<string, unknown>;
+      const thumbnailUrl = safeAssetUrl(meta.thumbnailUrl);
+      const logoUrl = safeAssetUrl(meta.logoUrl);
+      if (thumbnailUrl || logoUrl) {
+        bookMetaOverrides[bookId] = {
+          ...(thumbnailUrl ? { thumbnailUrl } : {}),
+          ...(logoUrl ? { logoUrl } : {}),
+        };
+      }
+    }
+  }
+
+  return {
+    gateEnabled: Boolean(obj.gateEnabled),
+    pickerLayout: obj.pickerLayout === 'vertical' ? 'vertical' : 'horizontal',
+    defaultExamLayout: obj.defaultExamLayout === 'vertical' ? 'vertical' : 'horizontal',
+    categories,
+    bookMetaOverrides,
+    updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt.slice(0, 60) : base.updatedAt,
+  };
+}
 
 function sanitizeId(value: unknown, maxLen = 128): string | null {
   if (typeof value !== 'string') return null;
@@ -741,7 +1581,7 @@ function isSafeStoredUrl(rawUrl: string, allowRelative = true): boolean {
   if (!trimmed) return true;
   if (/[\x00-\x1f\x7f]/.test(trimmed)) return false;
   if (allowRelative && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return /^\/(api\/media|uploads|assets|src\/assets)\/[a-zA-Z0-9_./-]+$/.test(trimmed);
+    return /^\/(api\/media|api\/audio|uploads|assets|src\/assets)\/[a-zA-Z0-9_./-]+$/.test(trimmed);
   }
   return isSafeExternalUrl(trimmed, false);
 }
@@ -774,6 +1614,138 @@ function verifyImageMagicBytes(buffer: Buffer, ext: string): boolean {
     );
   }
   return false;
+}
+
+function verifyAudioMagicBytes(buffer: Buffer, ext: string): boolean {
+  if (buffer.length < 16) return false;
+  if (ext === 'mp3') {
+    if (buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) return true; // ID3
+    if (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) return true; // MPEG sync
+    return false;
+  }
+  if (ext === 'wav') {
+    return (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WAVE'
+    );
+  }
+  if (ext === 'ogg') {
+    return buffer.subarray(0, 4).toString('ascii') === 'OggS';
+  }
+  if (ext === 'webm') {
+    return (
+      buffer[0] === 0x1a &&
+      buffer[1] === 0x45 &&
+      buffer[2] === 0xdf &&
+      buffer[3] === 0xa3
+    );
+  }
+  if (ext === 'm4a') {
+    return buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+  }
+  return false;
+}
+
+function audioMimeForExt(ext: string): string {
+  if (ext === 'mp3') return 'audio/mpeg';
+  if (ext === 'wav') return 'audio/wav';
+  if (ext === 'ogg') return 'audio/ogg';
+  if (ext === 'webm') return 'audio/webm';
+  if (ext === 'm4a') return 'audio/mp4';
+  return 'application/octet-stream';
+}
+
+function isAnnouncementExpired(rec: AnnouncementRecord, nowMs = Date.now()): boolean {
+  if (!rec.expiresAt) return false;
+  const expMs = Date.parse(rec.expiresAt);
+  return Number.isFinite(expMs) && expMs <= nowMs;
+}
+
+function sanitizePriority(val: unknown): AnnouncementPriority {
+  return val === 'urgent' || val === 'warning' || val === 'success' ? val : 'info';
+}
+
+function toPublicAnnouncement(rec: AnnouncementRecord, deviceId: string) {
+  const cleanId = deviceId.trim().toLowerCase();
+  const likedByMe = cleanId
+    ? Array.isArray(rec.likedDeviceIds) && rec.likedDeviceIds.some((d) => d.trim().toLowerCase() === cleanId)
+    : false;
+  return {
+    id: rec.id,
+    title: rec.title,
+    message: rec.message,
+    priority: rec.priority,
+    blinkFast: Boolean(rec.blinkFast),
+    autoPopup: Boolean(rec.autoPopup),
+    dismissible: rec.dismissible !== false,
+    closeDelaySeconds: Math.max(0, Math.min(15, Math.floor(rec.closeDelaySeconds || 0))),
+    imageUrl: rec.imageUrl || '',
+    audioUrl: rec.audioUrl || '',
+    audioMimeType: rec.audioMimeType || '',
+    audioDurationSec: Math.max(0, Math.floor(rec.audioDurationSec || 0)),
+    audioFileName: rec.audioFileName || '',
+    autoPlayAudio: Boolean(rec.autoPlayAudio),
+    ctaLabel: rec.ctaLabel || '',
+    ctaUrl: rec.ctaUrl || '',
+    active: Boolean(rec.active),
+    pinned: Boolean(rec.pinned),
+    expiresAt: rec.expiresAt || '',
+    likesCount: Math.max(0, Math.floor(rec.likesCount || 0)),
+    likedByMe,
+    viewsCount: Math.max(0, Math.floor(rec.viewsCount || 0)),
+    audioPlaysCount: Math.max(0, Math.floor(rec.audioPlaysCount || 0)),
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    publishedAt: rec.publishedAt,
+  };
+}
+
+function toAdminAnnouncement(rec: AnnouncementRecord) {
+  const pub = toPublicAnnouncement(rec, '');
+  const { likedByMe: _ignored, ...rest } = pub;
+  return {
+    ...rest,
+    createdBy: rec.createdBy || 'admin',
+    likedDeviceCount: Array.isArray(rec.likedDeviceIds) ? rec.likedDeviceIds.length : 0,
+  };
+}
+
+function sortAnnouncements(list: AnnouncementRecord[]): AnnouncementRecord[] {
+  const rank = (p: AnnouncementPriority) => (p === 'urgent' ? 0 : p === 'warning' ? 1 : p === 'info' ? 2 : 3);
+  return [...list].sort((a, b) => {
+    if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+    if (rank(a.priority) !== rank(b.priority)) return rank(a.priority) - rank(b.priority);
+    return (Date.parse(b.publishedAt || b.createdAt) || 0) - (Date.parse(a.publishedAt || a.createdAt) || 0);
+  });
+}
+
+function getActivePublicAnnouncements(deviceId: string) {
+  const nowMs = Date.now();
+  const list = Array.isArray(storeState.announcements) ? storeState.announcements : [];
+  const active = list.filter((a) => a.active && !isAnnouncementExpired(a, nowMs));
+  return sortAnnouncements(active).map((a) => toPublicAnnouncement(a, deviceId));
+}
+
+function deleteUnusedAudioFile(audioUrl: string, allAnnouncements: AnnouncementRecord[]) {
+  if (!audioUrl || !audioUrl.startsWith('/api/audio/')) return;
+  const stillInAnn = allAnnouncements.some((a) => a.audioUrl === audioUrl);
+  const vs = storeState.voiceSettings;
+  const stillInVoice =
+    vs?.loadingVoice?.audioUrl === audioUrl || vs?.keyVerifyVoice?.audioUrl === audioUrl;
+  if (stillInAnn || stillInVoice) return;
+  const rawId = sanitizeId(audioUrl.slice('/api/audio/'.length), 128);
+  if (!rawId) return;
+  const resolvedDir = path.resolve(AUDIO_DIR);
+  for (const ext of ['mp3', 'wav', 'ogg', 'webm', 'm4a']) {
+    const candidate = path.resolve(resolvedDir, `${rawId}.${ext}`);
+    if (candidate.startsWith(resolvedDir + path.sep) && fs.existsSync(candidate)) {
+      try {
+        fs.unlinkSync(candidate);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
 }
 
 interface StepTokenPayload {
@@ -878,9 +1850,192 @@ async function checkDistributedRateLimit(
   }
 }
 
+function timingSafeMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isCloudflareProxyTrusted(): boolean {
+  return (process.env.CLOUDFLARE_PROXY_ENABLED || '').trim().toLowerCase() === 'true';
+}
+
+function hasValidOriginVerifySecret(req: Request): boolean {
+  const configured = (process.env.CLOUDFLARE_ORIGIN_SECRET || '').trim();
+  if (!configured) return false;
+  const provided = (req.get('x-origin-verify') || '').trim();
+  return timingSafeMatch(provided, configured);
+}
+
 function getClientIp(req: Request): string {
-  // Uses Express req.ip (derived securely from trust proxy=1) rather than spoofing-prone raw X-Forwarded-For[0]
+  // Trust CF-Connecting-IP only when Cloudflare proxy trust or Origin Verify Secret is explicitly confirmed
+  if (isCloudflareProxyTrusted() || hasValidOriginVerifySecret(req)) {
+    const cfIp = (req.get('cf-connecting-ip') || '').trim();
+    if (cfIp && /^[0-9a-fA-F:.]{3,45}$/.test(cfIp)) {
+      return cfIp;
+    }
+  }
+  // Fallback securely to Express req.ip (derived from trust proxy=1)
   return (req.ip || req.socket?.remoteAddress || 'unknown').trim();
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare-Style Edge Shield, WAF, Bad Bot Guard, Auto-Ban & Turnstile State
+// ---------------------------------------------------------------------------
+const SHIELD_SEARCH_BOT_REGEX =
+  /(googlebot|mediapartners-google|adsbot-google|bingbot|duckduckbot|slurp|yandexbot|baiduspider|facebookexternalhit|twitterbot|whatsapp|telegrambot)/i;
+const SHIELD_SCANNER_UA_REGEX =
+  /(sqlmap|nikto|nmap|masscan|zgrab|nuclei|acunetix|nessus|openvas|gobuster|dirbuster|ffuf|wfuzz|havij|hydra|metasploit|burpsuite|wpscan|shodan|censys|libwww-perl|lwp-trivial|scrapy|httrack|webcopier|sitesucker|cyotek|teleport\s*pro|offline\s*explorer|webzip|webstripper|blackwidow|python-requests|python-urllib|aiohttp|httpx|pycurl|mechanize|beautifulsoup|go-http-client|okhttp|guzzle|curl\/|wget\/|httpie|postmanruntime|insomnia|node-fetch|undici|axios\/|superagent|cheerio|jsdom|puppeteer|playwright|headlesschrome|phantomjs|selenium|webdriver|cypress|gptbot|ccbot|bytespider|claudebot|anthropic-ai|perplexitybot|petalbot|semrushbot|ahrefsbot|mj12bot|dotbot|screaming\s*frog|dataforseobot|amazonbot|meta-externalagent|applebot-extended|diffbot|omgili|cohere-ai|yandeximages)/i;
+const SHIELD_EXPLOIT_PATH_REGEX =
+  /(\.\.[/\\]|%2e%2e|%00|\0|\/\.env|\/\.git(?:\/|$)|\/\.htaccess|\/wp-admin|\/wp-login\.php|\/xmlrpc\.php|\/phpmyadmin|\/etc\/passwd|\/proc\/self|\/actuator\/|\/cgi-bin\/|\/boaform|\/vendor\/phpunit|\/eval-stdin\.php)/i;
+const SHIELD_QUERY_ATTACK_REGEX =
+  /(<script\b|javascript:|vbscript:|onerror\s*=|onload\s*=|union\s+(?:all\s+)?select\b|drop\s+table\b|information_schema|sleep\s*\(\s*\d|benchmark\s*\(|base64_decode\s*\(|\.\.[/\\]|%2e%2e|\$\{jndi:|;\s*(?:cat|ls|whoami|wget|curl)\s)/i;
+
+const shieldBurstBuckets = new Map<string, number[]>();
+const shieldStrikeBuckets = new Map<string, number[]>();
+const shieldBannedIps = new Map<string, { reason: string; hits: number; bannedUntil: number }>();
+const shieldRecentEvents: ShieldThreatEvent[] = [];
+const shieldStats = {
+  totalRequestsInspected: 0,
+  totalWafBlocked: 0,
+  totalBotBlocked: 0,
+  totalRateBlocked: 0,
+  totalOriginBlocked: 0,
+  totalProxyBlocked: 0,
+  totalTurnstilePassed: 0,
+  totalTurnstileFailed: 0,
+};
+
+function normalizeHostname(rawHost: string): string {
+  const first = rawHost.split(',')[0]?.trim().toLowerCase() || '';
+  if (!first) return '';
+  if (first.startsWith('[')) {
+    const end = first.indexOf(']');
+    return end > 0 ? first.slice(0, end + 1) : first;
+  }
+  return first.replace(/:\d+$/, '');
+}
+
+function getAllowedHostnames(allowedOrigins: Set<string>): Set<string> {
+  const hosts = new Set<string>(['localhost', '127.0.0.1', '0.0.0.0']);
+  for (const origin of allowedOrigins) {
+    try {
+      hosts.add(normalizeHostname(new URL(origin).host));
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  return hosts;
+}
+
+function isAllowedRequestHost(hostname: string, allowedHostnames: Set<string>): boolean {
+  if (!hostname) return false;
+  if (allowedHostnames.has(hostname)) return true;
+  if (
+    hostname.endsWith('.run.app') ||
+    hostname.endsWith('.ai.studio') ||
+    hostname.endsWith('.googleusercontent.com')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const SHIELD_PROXY_VIA_REGEX =
+  /(privoxy|tinyproxy|glype|phproxy|croxyproxy|hidemyass|webproxy|3proxy|mitmproxy|burpsuite|charlesproxy|fiddler|proxyman|squid\/)/i;
+
+function isLocalLoopbackIp(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+function recordShieldEvent(
+  ip: string,
+  kind: ShieldThreatEvent['kind'],
+  reason: string,
+  pathStr: string,
+  strikeCount = 1,
+  autoBanMinutes = 15
+) {
+  const now = Date.now();
+  shieldRecentEvents.unshift({
+    id: `sh_${now}_${crypto.randomBytes(3).toString('hex')}`,
+    ip,
+    kind,
+    reason: reason.slice(0, 140),
+    path: pathStr.slice(0, 120),
+    createdAt: new Date(now).toISOString(),
+  });
+  if (shieldRecentEvents.length > 80) {
+    shieldRecentEvents.length = 80;
+  }
+
+  if (strikeCount <= 0 || isLocalLoopbackIp(ip)) return;
+  if (shieldStrikeBuckets.size > 4000) {
+    pruneRateMap(shieldStrikeBuckets, 10 * 60_000);
+  }
+  const strikes = (shieldStrikeBuckets.get(ip) || []).filter((ts) => now - ts < 10 * 60_000);
+  for (let i = 0; i < strikeCount; i += 1) strikes.push(now);
+  shieldStrikeBuckets.set(ip, strikes);
+
+  if (strikes.length >= 6) {
+    const mins = Math.max(1, Math.min(1440, autoBanMinutes || 15));
+    const prev = shieldBannedIps.get(ip);
+    shieldBannedIps.set(ip, {
+      reason: `${kind}: ${reason}`.slice(0, 120),
+      hits: (prev?.hits || 0) + strikes.length,
+      bannedUntil: now + mins * 60_000,
+    });
+    shieldStrikeBuckets.delete(ip);
+    securityLog('WARN', 'SHIELD_IP_AUTO_BANNED', { ip, kind, reason, minutes: mins });
+    shieldRecentEvents.unshift({
+      id: `ban_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      ip,
+      kind: 'AUTO_BAN',
+      reason: `Auto-banned for ${mins} min (${reason})`.slice(0, 140),
+      path: pathStr.slice(0, 120),
+      createdAt: new Date(now).toISOString(),
+    });
+    if (shieldRecentEvents.length > 80) {
+      shieldRecentEvents.length = 80;
+    }
+  }
+}
+
+function getActiveShieldBannedIps() {
+  const now = Date.now();
+  const list: Array<{ ip: string; reason: string; hits: number; bannedUntil: string }> = [];
+  for (const [ip, rec] of shieldBannedIps.entries()) {
+    if (now >= rec.bannedUntil) {
+      shieldBannedIps.delete(ip);
+      continue;
+    }
+    list.push({
+      ip,
+      reason: rec.reason,
+      hits: rec.hits,
+      bannedUntil: new Date(rec.bannedUntil).toISOString(),
+    });
+  }
+  return list.sort((a, b) => Date.parse(b.bannedUntil) - Date.parse(a.bannedUntil));
+}
+
+function isTurnstileConfiguredAndActive(): boolean {
+  const secret = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+  const cfg = storeState.securityShield;
+  return Boolean(cfg?.enabled && cfg.turnstileEnabled && cfg.turnstileSiteKey.trim() && secret);
+}
+
+function getPublicSecurityShieldSummary() {
+  const cfg = storeState.securityShield;
+  return {
+    enabled: Boolean(cfg?.enabled),
+    underAttackMode: Boolean(cfg?.enabled && cfg.underAttackMode),
+    wafEnabled: Boolean(cfg?.enabled && cfg.wafEnabled),
+    turnstileRequired: isTurnstileConfiguredAndActive(),
+    turnstileSiteKey: isTurnstileConfiguredAndActive() ? cfg.turnstileSiteKey.trim() : '',
+  };
 }
 
 function createRateLimiter(bucketPrefix: string, maxRequests: number, windowMs: number) {
@@ -1250,33 +2405,58 @@ interface AroLinksIntegrationStatus {
   callbackSecretConfigured: boolean;
   completionVerificationMode: 'hmac_callback' | 'signed_redirect_token';
   missingCapabilities: string[];
+  arolinksSource: 'env' | 'disk' | 'none';
+  signingKeySource: 'env' | 'disk' | 'memory';
+  hasEnvUrl: boolean;
+  hasEnvToken: boolean;
+  hasEnvSigningSecret: boolean;
+  tokenDecryptFailed: boolean;
 }
 
 function getEffectiveAroLinksCredentials() {
-  const envUrl = (process.env.AROLINKS_API_BASE_URL || '').trim();
-  const envToken = (process.env.AROLINKS_API_TOKEN || '').trim();
-  const apiUrl = envUrl || (storeState.arolinksConfig?.apiUrl || '').trim();
-  const apiToken = envToken || (storeState.arolinksConfig?.apiToken || '').trim();
-  return { apiUrl, apiToken };
+  const envUrl = normalizeAroLinksUrl(process.env.AROLINKS_API_BASE_URL || '');
+  const envToken = normalizeAroLinksSecret(process.env.AROLINKS_API_TOKEN || '');
+  const diskUrl = normalizeAroLinksUrl(storeState.arolinksConfig?.apiUrl || '');
+  const diskToken = normalizeAroLinksSecret(storeState.arolinksConfig?.apiToken || '');
+  const apiUrl = envUrl || diskUrl;
+  const apiToken = envToken || diskToken;
+  const source: 'env' | 'disk' | 'none' =
+    envUrl && envToken ? 'env' : apiUrl && apiToken ? 'disk' : 'none';
+  return {
+    apiUrl,
+    apiToken,
+    source,
+    hasEnvUrl: Boolean(envUrl),
+    hasEnvToken: Boolean(envToken),
+  };
 }
 
 function getAroLinksIntegrationStatus(): AroLinksIntegrationStatus {
-  const { apiUrl, apiToken } = getEffectiveAroLinksCredentials();
+  const { apiUrl, apiToken, source, hasEnvUrl, hasEnvToken } = getEffectiveAroLinksCredentials();
   const callbackSecret = (process.env.AROLINKS_CALLBACK_SECRET || '').trim();
 
   const arolinksApiConfigured = Boolean(apiUrl && apiToken && isSafeExternalUrl(apiUrl, true));
   const callbackSecretConfigured = Boolean(callbackSecret);
 
   const missingCapabilities: string[] = [];
-  if (!apiUrl) missingCapabilities.push('AroLinks API URL is not set in Admin Panel or environment');
+  if (!apiUrl) missingCapabilities.push('AroLinks API URL is not set in Admin Panel or Environment Secrets');
   else if (!isSafeExternalUrl(apiUrl, true)) missingCapabilities.push('AroLinks API URL must be a valid public HTTPS URL');
-  if (!apiToken) missingCapabilities.push('AroLinks API Token is not set in Admin Panel or environment');
+  if (!apiToken) missingCapabilities.push('AroLinks API Token is not set in Admin Panel or Environment Secrets');
+  if (arolinksTokenDecryptFailed && !apiToken) {
+    missingCapabilities.push('Previous encrypted token could not be decrypted after restart — restore from Cloud Vault or set Environment Secrets');
+  }
 
   return {
     arolinksApiConfigured,
     callbackSecretConfigured,
     completionVerificationMode: callbackSecretConfigured ? 'hmac_callback' : 'signed_redirect_token',
     missingCapabilities,
+    arolinksSource: source,
+    signingKeySource: SIGNING_KEY_STATE.source,
+    hasEnvUrl,
+    hasEnvToken,
+    hasEnvSigningSecret: SIGNING_KEY_STATE.source === 'env',
+    tokenDecryptFailed: arolinksTokenDecryptFailed,
   };
 }
 
@@ -1481,12 +2661,16 @@ function getDeviceActivationStatus(store: ServerStore, deviceId: string) {
     type: latest.accessType,
     exp: latest.expiresAt ? new Date(latest.expiresAt).getTime() : now + 3650 * 86400000,
   });
+  const maskedKey =
+    typeof latest.keyCode === 'string' && latest.keyCode.length > 6
+      ? `${latest.keyCode.slice(0, 4)}****-${latest.keyCode.slice(-4)}`
+      : null;
   return {
     activated: true as const,
     blocked: false as const,
     activation: {
       accessType: latest.accessType,
-      keyCode: latest.keyCode,
+      keyCode: maskedKey,
       activatedAt: latest.activatedAt,
       expiresAt: latest.expiresAt,
       token: token || '',
@@ -1544,6 +2728,9 @@ export async function createApp() {
   if (!fs.existsSync(UPLOADS_DIR)) {
     fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
   }
+  if (!fs.existsSync(AUDIO_DIR)) {
+    fs.mkdirSync(AUDIO_DIR, { recursive: true, mode: 0o700 });
+  }
   // Re-persist store on startup so plaintext secrets are encrypted/migrated when KEY_SIGNING_SECRET or env token is configured
   try {
     persistStore(storeState);
@@ -1573,8 +2760,14 @@ export async function createApp() {
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(), payment=(), usb=()');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    if (req.path.startsWith('/api/media/') || req.path.startsWith('/api/audio/')) {
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    } else if (req.path.startsWith('/api/')) {
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    }
     if (IS_PRODUCTION || req.secure || xfProto === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -1582,9 +2775,10 @@ export async function createApp() {
       res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     }
 
-    const scriptSrc = IS_PRODUCTION
-      ? "'self' https://www.google.com https://www.gstatic.com https://apis.google.com"
-      : "'self' 'unsafe-inline' https://www.google.com https://www.gstatic.com https://apis.google.com";
+    const adsScriptHosts =
+      'https://pagead2.googlesyndication.com https://*.googlesyndication.com https://partner.googleadservices.com https://www.googletagservices.com https://ep1.adtrafficquality.google https://ep2.adtrafficquality.google https://*.adtrafficquality.google https://adservice.google.com https://www.googletagmanager.com https://www.google-analytics.com https://*.doubleclick.net';
+    const turnstileHosts = 'https://challenges.cloudflare.com';
+    const scriptSrc = `'self' 'unsafe-inline' https://www.google.com https://www.gstatic.com https://apis.google.com ${turnstileHosts} ${adsScriptHosts}`;
 
     const csp = [
       "default-src 'self'",
@@ -1592,14 +2786,383 @@ export async function createApp() {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob: https:",
-      "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseappcheck.googleapis.com https://content-firebaseappcheck.googleapis.com https://www.google.com",
-      "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://www.google.com https://recaptcha.google.com",
+      "media-src 'self' blob: data: https:",
+      `connect-src 'self' ${turnstileHosts} https://competishun.com https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseappcheck.googleapis.com https://content-firebaseappcheck.googleapis.com https://www.google.com https://pagead2.googlesyndication.com https://*.googlesyndication.com https://*.doubleclick.net https://googleads.g.doubleclick.net https://ep1.adtrafficquality.google https://ep2.adtrafficquality.google https://*.adtrafficquality.google https://*.google-analytics.com https://*.analytics.google.com https://csi.gstatic.com`,
+      `frame-src 'self' ${turnstileHosts} https://competishun.com https://docs.google.com https://www.youtube-nocookie.com https://*.firebaseapp.com https://accounts.google.com https://www.google.com https://recaptcha.google.com https://googleads.g.doubleclick.net https://*.doubleclick.net https://tpc.googlesyndication.com https://pagead2.googlesyndication.com https://*.googlesyndication.com https://ep1.adtrafficquality.google https://ep2.adtrafficquality.google https://*.adtrafficquality.google`,
       "object-src 'none'",
       "base-uri 'self'",
       "form-action 'self'",
       `frame-ancestors ${frameAncestorsDirective}`,
     ].join('; ');
     res.setHeader('Content-Security-Policy', csp);
+    res.setHeader('X-RKX-Shield', storeState.securityShield?.enabled ? (storeState.securityShield.underAttackMode ? 'under-attack' : 'active') : 'off');
+    if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) {
+      res.setHeader('X-Robots-Tag', 'noindex, noarchive, nosnippet, noimageindex');
+    }
+    next();
+  });
+
+  const allowedHostnames = getAllowedHostnames(allowedOrigins);
+
+  // Global Cloudflare-Style Edge Shield, Anti-Proxy, WAF, Bad Bot Guard & Surge Auto-Ban Middleware
+  app.use((req, res, next) => {
+    const reqPath = req.path || '/';
+    // Block proxy/tunnel HTTP methods globally
+    if (req.method === 'TRACE' || req.method === 'TRACK' || req.method === 'CONNECT' || req.method === 'PROPFIND') {
+      shieldStats.totalProxyBlocked += 1;
+      recordShieldEvent(getClientIp(req), 'PROXY', `Blocked HTTP method ${req.method}`, reqPath, 3, storeState.securityShield?.autoBanMinutes || 15);
+      res.status(405).json({ error: 'Method blocked by security shield.', code: 'PROXY_BLOCKED' });
+      return;
+    }
+
+    // Never block health checks, ads.txt, or robots.txt
+    if (reqPath === '/api/health' || reqPath === '/ads.txt' || reqPath === '/robots.txt') {
+      next();
+      return;
+    }
+
+    const shield = storeState.securityShield;
+    if (!shield || !shield.enabled) {
+      next();
+      return;
+    }
+
+    const ip = getClientIp(req);
+    const ua = (req.get('user-agent') || '').trim();
+    const isAdminRoute = reqPath.startsWith('/api/admin');
+    shieldStats.totalRequestsInspected += 1;
+
+    // 0. Anti-Proxy / Anti-Mirror Guard (blocks unauthorized Host, Cloudflare Workers, MITM/proxy headers, smuggling, cross-site Sec-Fetch-Site, Origin & hotlinking)
+    if (shield.antiProxyEnabled !== false) {
+      const reqHostname = normalizeHostname(req.get('host') || '');
+
+      // Block reverse-proxy clones that rewrite Host to an unknown domain (e.g. proxy_set_header Host evil.com)
+      if (!isAllowedRequestHost(reqHostname, allowedHostnames)) {
+        shieldStats.totalProxyBlocked += 1;
+        recordShieldEvent(ip, 'PROXY', `Blocked unauthorized Host header (${reqHostname || 'empty'})`, reqPath, 3, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Unauthorized proxy or mirror domain blocked.', code: 'PROXY_BLOCKED' });
+        return;
+      }
+
+      // Block reverse-proxy path rewrite, Cloudflare Worker mirror, MITM & smuggling headers
+      const blockedSmugglingHeaders = [
+        'x-original-url',
+        'x-rewrite-url',
+        'x-original-uri',
+        'x-rewrite-uri',
+        'x-envoy-original-path',
+        'x-forwarded-prefix',
+        'x-forwarded-server',
+        'x-original-forwarded-for',
+        'x-real-host',
+        'x-custom-host',
+        'x-http-method-override',
+        'x-method-override',
+        'x-proxy-id',
+        'x-proxy-user',
+        'proxy-connection',
+        'proxy-authorization',
+        'cf-worker',
+      ] as const;
+      for (const hName of blockedSmugglingHeaders) {
+        if (req.headers[hName]) {
+          shieldStats.totalProxyBlocked += 1;
+          recordShieldEvent(ip, 'PROXY', `Blocked proxy/mirror header (${hName})`, reqPath, 3, shield.autoBanMinutes);
+          res.status(403).json({ error: 'Proxy or worker header blocked.', code: 'PROXY_BLOCKED' });
+          return;
+        }
+      }
+
+      // Block known web-proxy / MITM interceptors in Via header
+      const viaHdr = typeof req.headers.via === 'string' ? req.headers.via.trim() : '';
+      if (viaHdr && SHIELD_PROXY_VIA_REGEX.test(viaHdr)) {
+        shieldStats.totalProxyBlocked += 1;
+        recordShieldEvent(ip, 'PROXY', `Blocked anonymizing/MITM Via proxy (${viaHdr.slice(0, 40)})`, reqPath, 3, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Anonymizing proxy or interceptor blocked.', code: 'PROXY_BLOCKED' });
+        return;
+      }
+
+      // Block suspicious multi-hop proxy relay chains (more than 5 X-Forwarded-For hops on non-loopback)
+      const xffHdr = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : '';
+      if (!isLocalLoopbackIp(ip) && xffHdr) {
+        const hopCount = xffHdr.split(',').map((s) => s.trim()).filter(Boolean).length;
+        if (hopCount > 5) {
+          shieldStats.totalProxyBlocked += 1;
+          recordShieldEvent(ip, 'PROXY', `Blocked deep proxy relay chain (${hopCount} hops)`, reqPath, 2, shield.autoBanMinutes);
+          res.status(403).json({ error: 'Multi-hop proxy relay blocked.', code: 'PROXY_BLOCKED' });
+          return;
+        }
+      }
+
+      // Block mismatched reverse-proxy host forwarding (e.g. fake-clone.com proxying our site)
+      for (const hdr of ['x-forwarded-host', 'x-original-host', 'x-host'] as const) {
+        const rawVal = req.headers[hdr];
+        if (typeof rawVal === 'string' && rawVal.trim()) {
+          const fwdHost = normalizeHostname(rawVal);
+          if (fwdHost && fwdHost !== reqHostname && !allowedHostnames.has(fwdHost)) {
+            shieldStats.totalProxyBlocked += 1;
+            recordShieldEvent(ip, 'PROXY', `Blocked reverse-proxy host mismatch (${hdr}: ${fwdHost})`, reqPath, 3, shield.autoBanMinutes);
+            res.status(403).json({ error: 'Unauthorized reverse-proxy access blocked.', code: 'PROXY_BLOCKED' });
+            return;
+          }
+        }
+      }
+
+      // Block RFC 7239 Forwarded: host=... mismatching our host
+      const forwardedHdr = typeof req.headers.forwarded === 'string' ? req.headers.forwarded : '';
+      if (forwardedHdr) {
+        const hostMatch = /host="?([^;,"\s]+)"?/i.exec(forwardedHdr);
+        if (hostMatch?.[1]) {
+          const fwdHost = normalizeHostname(hostMatch[1]);
+          if (fwdHost && fwdHost !== reqHostname && !allowedHostnames.has(fwdHost)) {
+            shieldStats.totalProxyBlocked += 1;
+            recordShieldEvent(ip, 'PROXY', `Blocked Forwarded host proxy (${fwdHost})`, reqPath, 3, shield.autoBanMinutes);
+            res.status(403).json({ error: 'Unauthorized proxy forwarding blocked.', code: 'PROXY_BLOCKED' });
+            return;
+          }
+        }
+      }
+
+      // Protected API & media paths for cross-site / hotlink / referer checks
+      const isProtectedApiPath =
+        reqPath.startsWith('/api/portal/') ||
+        reqPath.startsWith('/api/keys/') ||
+        reqPath.startsWith('/api/key-sessions/') ||
+        reqPath.startsWith('/api/ncert/') ||
+        reqPath.startsWith('/api/rkx-books/') ||
+        reqPath.startsWith('/api/admin/') ||
+        reqPath.startsWith('/api/public/');
+      const isProtectedMediaPath =
+        reqPath.startsWith('/api/media/') ||
+        reqPath.startsWith('/api/audio/') ||
+        reqPath.startsWith('/uploads/');
+
+      // Block browser cross-site API & media requests even when Referer/Origin are stripped
+      const secFetchSite = (req.get('sec-fetch-site') || '').trim().toLowerCase();
+      if (secFetchSite === 'cross-site' && (isProtectedApiPath || isProtectedMediaPath)) {
+        shieldStats.totalProxyBlocked += 1;
+        recordShieldEvent(ip, 'PROXY', `Blocked cross-site Sec-Fetch-Site request`, reqPath, 2, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Cross-site proxy or hotlink request blocked.', code: 'PROXY_BLOCKED' });
+        return;
+      }
+
+      // Block unauthorized third-party Origin on protected APIs & media (prevents CORS-proxy & media hotlink theft)
+      const originHdr = (req.get('origin') || '').trim();
+      if ((isProtectedApiPath || isProtectedMediaPath) && originHdr && originHdr !== 'null') {
+        try {
+          const origHost = normalizeHostname(new URL(originHdr).host);
+          if (origHost && origHost !== reqHostname && !allowedHostnames.has(origHost)) {
+            shieldStats.totalProxyBlocked += 1;
+            recordShieldEvent(ip, 'PROXY', `Blocked unauthorized Origin (${origHost})`, reqPath, 2, shield.autoBanMinutes);
+            res.status(403).json({ error: 'Unauthorized cross-origin proxy blocked.', code: 'PROXY_BLOCKED' });
+            return;
+          }
+        } catch {
+          shieldStats.totalProxyBlocked += 1;
+          recordShieldEvent(ip, 'PROXY', 'Blocked malformed Origin header', reqPath, 2, shield.autoBanMinutes);
+          res.status(403).json({ error: 'Invalid origin header blocked.', code: 'PROXY_BLOCKED' });
+          return;
+        }
+      } else if ((isProtectedApiPath || isProtectedMediaPath) && originHdr === 'null') {
+        shieldStats.totalProxyBlocked += 1;
+        recordShieldEvent(ip, 'PROXY', 'Blocked sandboxed null Origin proxy attempt', reqPath, 2, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Sandboxed proxy request blocked.', code: 'PROXY_BLOCKED' });
+        return;
+      }
+
+      // Block unauthorized third-party Referer scraping / hotlinking on protected APIs & media
+      const referer = (req.get('referer') || '').trim();
+      if ((isProtectedApiPath || isProtectedMediaPath) && referer) {
+        try {
+          const refHost = normalizeHostname(new URL(referer).host);
+          if (refHost && refHost !== reqHostname && !allowedHostnames.has(refHost)) {
+            shieldStats.totalProxyBlocked += 1;
+            recordShieldEvent(ip, 'PROXY', `Blocked third-party proxy/hotlink referer (${refHost})`, reqPath, 2, shield.autoBanMinutes);
+            res.status(403).json({ error: 'External site proxying or hotlinking blocked.', code: 'PROXY_BLOCKED' });
+            return;
+          }
+        } catch {
+          // ignore malformed referer
+        }
+      }
+    }
+
+    // Bypass heavy WAF/bot checks on static public assets & media (after anti-proxy checks above)
+    if (
+      reqPath.startsWith('/assets/') ||
+      reqPath.startsWith('/favicon') ||
+      reqPath.startsWith('/api/media/') ||
+      reqPath.startsWith('/api/audio/')
+    ) {
+      next();
+      return;
+    }
+
+    // 1. Optional Cloudflare Origin Lock (requires CLOUDFLARE_ORIGIN_SECRET env var + X-Origin-Verify header)
+    if (
+      shield.originLockEnabled &&
+      Boolean((process.env.CLOUDFLARE_ORIGIN_SECRET || '').trim()) &&
+      !isLocalLoopbackIp(ip) &&
+      reqPath.startsWith('/api/')
+    ) {
+      if (!hasValidOriginVerifySecret(req)) {
+        shieldStats.totalOriginBlocked += 1;
+        recordShieldEvent(ip, 'ORIGIN_LOCK', 'Direct origin bypass blocked (missing X-Origin-Verify)', reqPath, 2, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Direct origin access blocked by edge shield.', code: 'ORIGIN_LOCKED' });
+        return;
+      }
+    }
+
+    // 2. Active Auto-Ban Check (never lock out signed-in admin recovery endpoints on loopback)
+    const ban = shieldBannedIps.get(ip);
+    if (ban && !isLocalLoopbackIp(ip)) {
+      if (Date.now() < ban.bannedUntil) {
+        const retrySec = Math.max(10, Math.ceil((ban.bannedUntil - Date.now()) / 1000));
+        res.setHeader('Retry-After', String(retrySec));
+        res.status(403).json({
+          error: 'Your IP is temporarily blocked due to suspicious activity. Please try again later.',
+          code: 'SHIELD_IP_BANNED',
+        });
+        return;
+      }
+      shieldBannedIps.delete(ip);
+    }
+
+    // 3. Allow legitimate search & AdSense crawlers on non-admin routes when enabled
+    const isSearchBot = Boolean(shield.allowSearchBots && SHIELD_SEARCH_BOT_REGEX.test(ua));
+    if (isSearchBot && !isAdminRoute && !reqPath.startsWith('/api/')) {
+      next();
+      return;
+    }
+
+    // 4. WAF Exploit Path & Query Injection Filter (inspects URL path + query only, never admin HTML upload body)
+    if (shield.wafEnabled) {
+      let decodedUrl = req.originalUrl || reqPath;
+      try {
+        decodedUrl = decodeURIComponent(decodedUrl);
+      } catch {
+        // Keep raw string if malformed percent-encoding (itself suspicious)
+        if (/%[0-9a-fA-F]?$/.test(req.originalUrl || '')) {
+          shieldStats.totalWafBlocked += 1;
+          recordShieldEvent(ip, 'WAF', 'Malformed URL encoding probe', reqPath, 2, shield.autoBanMinutes);
+          res.status(400).json({ error: 'Malformed request blocked by firewall.', code: 'WAF_BLOCKED' });
+          return;
+        }
+      }
+
+      if (SHIELD_EXPLOIT_PATH_REGEX.test(reqPath) || SHIELD_EXPLOIT_PATH_REGEX.test(decodedUrl)) {
+        shieldStats.totalWafBlocked += 1;
+        recordShieldEvent(ip, 'WAF', 'Blocked exploit / sensitive file probe', reqPath, 3, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Request blocked by security firewall.', code: 'WAF_BLOCKED' });
+        return;
+      }
+
+      const queryPart = decodedUrl.includes('?') ? decodedUrl.slice(decodedUrl.indexOf('?') + 1) : '';
+      if (queryPart && SHIELD_QUERY_ATTACK_REGEX.test(queryPart)) {
+        shieldStats.totalWafBlocked += 1;
+        recordShieldEvent(ip, 'WAF', 'Blocked SQLi/XSS query attack signature', reqPath, 3, shield.autoBanMinutes);
+        res.status(403).json({ error: 'Suspicious query blocked by security firewall.', code: 'WAF_BLOCKED' });
+        return;
+      }
+    }
+
+    // 5. Known Vulnerability Scanner, Scraper, CLI & AI Bot UA Blocker
+    if (shield.badBotBlockEnabled && ua && SHIELD_SCANNER_UA_REGEX.test(ua)) {
+      shieldStats.totalBotBlocked += 1;
+      recordShieldEvent(ip, 'BAD_BOT', `Blocked scanner/scraper UA: ${ua.slice(0, 40)}`, reqPath, 3, shield.autoBanMinutes);
+      res.status(403).json({ error: 'Automated scraper or bot blocked by security shield.', code: 'BAD_BOT_BLOCKED' });
+      return;
+    }
+
+    // 5b. Block empty User-Agent & direct JSON dumping on protected API routes (non-loopback only)
+    const isProtectedJsonDataPath =
+      reqPath.startsWith('/api/portal/') ||
+      reqPath === '/api/ncert/catalog' ||
+      reqPath.startsWith('/api/ncert/books/') ||
+      reqPath === '/api/rkx-books/catalog' ||
+      reqPath.startsWith('/api/rkx-books/books/') ||
+      reqPath.startsWith('/api/rkx-books/exercises/');
+    const isAnyProtectedScrapePath =
+      isProtectedJsonDataPath ||
+      reqPath.startsWith('/api/ncert/') ||
+      reqPath.startsWith('/api/rkx-books/') ||
+      reqPath.startsWith('/api/public/') ||
+      reqPath.startsWith('/api/keys/') ||
+      reqPath.startsWith('/api/key-sessions/');
+    if (!isLocalLoopbackIp(ip) && shield.badBotBlockEnabled && !ua && isAnyProtectedScrapePath) {
+      shieldStats.totalBotBlocked += 1;
+      recordShieldEvent(ip, 'BAD_BOT', 'Blocked empty User-Agent scraper request', reqPath, 2, shield.autoBanMinutes);
+      res.status(403).json({ error: 'Automated request blocked by security shield.', code: 'BAD_BOT_BLOCKED' });
+      return;
+    }
+    if (
+      !isLocalLoopbackIp(ip) &&
+      req.method !== 'OPTIONS' &&
+      shield.antiProxyEnabled !== false &&
+      isProtectedJsonDataPath &&
+      req.get('x-requested-with') !== 'RKX-Portal'
+    ) {
+      shieldStats.totalProxyBlocked += 1;
+      recordShieldEvent(ip, 'PROXY', 'Blocked direct JSON scrape (missing X-Requested-With)', reqPath, 2, shield.autoBanMinutes);
+      res.status(403).json({ error: 'Direct API scraping blocked.', code: 'PROXY_BLOCKED' });
+      return;
+    }
+
+    // 6. Surge / DDoS Burst Limiter (strictly throttled in Under Attack Mode; exempt loopback & authenticated admin)
+    if (reqPath.startsWith('/api/') && !isAdminRoute && !isLocalLoopbackIp(ip)) {
+      const limitPerMin = shield.underAttackMode
+        ? Math.max(20, Math.min(80, Math.floor(shield.rateLimitBurstPerMin / 4)))
+        : Math.max(40, Math.min(2000, shield.rateLimitBurstPerMin || 240));
+      const now = Date.now();
+      if (shieldBurstBuckets.size > 4000) {
+        pruneRateMap(shieldBurstBuckets, 60_000);
+      }
+      const hits = (shieldBurstBuckets.get(ip) || []).filter((ts) => now - ts < 60_000);
+      if (hits.length >= limitPerMin) {
+        shieldStats.totalRateBlocked += 1;
+        recordShieldEvent(
+          ip,
+          'SURGE',
+          `Exceeded ${limitPerMin} req/min burst shield${shield.underAttackMode ? ' (Under Attack)' : ''}`,
+          reqPath,
+          2,
+          shield.autoBanMinutes
+        );
+        res.setHeader('Retry-After', '60');
+        res.status(429).json({
+          error: 'Traffic shield active. Too many requests — please wait a minute.',
+          code: 'SHIELD_RATE_LIMIT',
+        });
+        return;
+      }
+      hits.push(now);
+      shieldBurstBuckets.set(ip, hits);
+    }
+
+    // 7. Enforce Cloudflare Turnstile shield token on public API routes ONLY when enabled & keys configured
+    const needsTurnstileToken =
+      isTurnstileConfiguredAndActive() &&
+      !isLocalLoopbackIp(ip) &&
+      (reqPath.startsWith('/api/portal/') ||
+        reqPath === '/api/ncert/catalog' ||
+        reqPath.startsWith('/api/ncert/books/') ||
+        reqPath === '/api/rkx-books/catalog' ||
+        reqPath.startsWith('/api/rkx-books/books/') ||
+        reqPath.startsWith('/api/rkx-books/exercises/') ||
+        reqPath.startsWith('/api/key-sessions/') ||
+        reqPath === '/api/keys/activate');
+    if (needsTurnstileToken) {
+      const shieldToken = (req.get('x-shield-token') || '').trim();
+      const verified = shieldToken ? verifySignedPayload<{ ip: string; exp: number; kind: string }>(shieldToken) : null;
+      if (!verified || verified.kind !== 'turnstile' || Date.now() > verified.exp) {
+        res.status(403).json({
+          error: 'Please complete the human verification check to continue.',
+          code: 'TURNSTILE_REQUIRED',
+        });
+        return;
+      }
+    }
+
     next();
   });
 
@@ -1611,9 +3174,9 @@ export async function createApp() {
     next();
   });
 
-  // Strict CORS, Privacy Cache-Control, Anti-Capture Fetch-Metadata & Unexpected HTTP Method Protection on /api/*
+  // Strict CORS, Privacy Cache-Control & Unexpected HTTP Method Protection on /api/*
   app.use('/api', (req, res, next) => {
-    const allowedMethods = new Set(['GET', 'POST', 'DELETE', 'OPTIONS']);
+    const allowedMethods = new Set(['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']);
     if (!allowedMethods.has(req.method)) {
       res.status(405).json({ error: 'Method not allowed.' });
       return;
@@ -1630,14 +3193,6 @@ export async function createApp() {
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-
-      // Block cross-site programmatic XHR/fetch scraping attempts via Fetch Metadata
-      const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-      if (secFetchSite === 'cross-site') {
-        securityLog('WARN', 'CROSS_SITE_FETCH_BLOCKED', { path: req.path, ip: getClientIp(req) });
-        res.status(403).json({ error: 'Cross-site request blocked by privacy shield.' });
-        return;
-      }
     }
 
     const origin = req.headers.origin;
@@ -1657,8 +3212,33 @@ export async function createApp() {
       }
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Device-Id, X-Firebase-AppCheck');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Device-Id, X-Activation-Token, X-Requested-With, X-Firebase-AppCheck, X-Shield-Token');
+    }
+
+    // Require matching Origin, Referer, or X-Requested-With on state-changing browser API calls
+    const isMutating = req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE';
+    const isWebhookPath = req.path === '/arolinks/webhook';
+    if (isMutating && isSensitiveApi && !isWebhookPath && !req.path.startsWith('/admin')) {
+      const reqHost = normalizeHostname(req.get('host') || '');
+      const hasSameOriginHeader = Boolean(origin); // already validated above
+      let hasSameReferer = false;
+      const refHeader = (req.get('referer') || '').trim();
+      if (refHeader) {
+        try {
+          const rh = normalizeHostname(new URL(refHeader).host);
+          hasSameReferer = Boolean(rh && (rh === reqHost || allowedHostnames.has(rh)));
+        } catch {
+          hasSameReferer = false;
+        }
+      }
+      const hasCustomHeader = (req.get('x-requested-with') || '').trim() === 'RKX-Portal';
+      if (!hasSameOriginHeader && !hasSameReferer && !hasCustomHeader && !isLocalLoopbackIp(getClientIp(req))) {
+        shieldStats.totalProxyBlocked += 1;
+        recordShieldEvent(getClientIp(req), 'PROXY', 'Blocked unverified cross-site/proxy mutation', req.originalUrl || req.path, 2, storeState.securityShield?.autoBanMinutes || 15);
+        res.status(403).json({ error: 'Request origin verification failed.', code: 'PROXY_BLOCKED' });
+        return;
+      }
     }
 
     if (req.method === 'OPTIONS') {
@@ -1668,22 +3248,48 @@ export async function createApp() {
     next();
   });
 
-  // Scoped JSON body size limits: 15mb for custom/HTML mock imports & restore, 6mb for images, 64kb for others
+  // Scoped JSON body size limits: 50mb for full backup restore (includes voice audio files), 15mb for custom/HTML mock imports, 6mb for images, 64kb for others
   const uploadJsonParser = express.json({ limit: '6mb' });
+  const audioJsonParser = express.json({ limit: '13mb' });
   const contentJsonParser = express.json({ limit: '15mb' });
+  const restoreJsonParser = express.json({ limit: '50mb' });
   const standardJsonParser = express.json({ limit: '64kb' });
   app.use((req, res, next) => {
     if (req.path === '/api/admin/upload-image') {
       uploadJsonParser(req, res, next);
+    } else if (req.path === '/api/admin/upload-audio') {
+      audioJsonParser(req, res, next);
+    } else if (req.path === '/api/admin/restore') {
+      restoreJsonParser(req, res, next);
     } else if (
       req.path === '/api/admin/books' ||
-      req.path === '/api/admin/books/import-html' ||
-      req.path === '/api/admin/restore'
+      req.path === '/api/admin/books/import-html'
     ) {
       contentJsonParser(req, res, next);
     } else {
       standardJsonParser(req, res, next);
     }
+  });
+
+  // Prototype-pollution & operator key guard for all API payloads & queries
+  const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+  const hasDangerousKey = (val: unknown, depth = 0): boolean => {
+    if (!val || typeof val !== 'object' || depth > 6) return false;
+    if (Array.isArray(val)) return val.some((item) => hasDangerousKey(item, depth + 1));
+    for (const k of Object.keys(val as Record<string, unknown>)) {
+      if (DANGEROUS_KEYS.has(k) || k.startsWith('$')) return true;
+      if (hasDangerousKey((val as Record<string, unknown>)[k], depth + 1)) return true;
+    }
+    return false;
+  };
+  app.use('/api', (req, res, next) => {
+    if (hasDangerousKey(req.query) || (req.body && hasDangerousKey(req.body))) {
+      shieldStats.totalWafBlocked += 1;
+      recordShieldEvent(getClientIp(req), 'WAF', 'Blocked dangerous payload key', req.path, 3, storeState.securityShield?.autoBanMinutes || 15);
+      res.status(400).json({ error: 'Invalid request payload.', code: 'WAF_BLOCKED' });
+      return;
+    }
+    next();
   });
 
   // Global cross-container media store (/api/media/:assetId -> local cache or publicAssets in Firestore)
@@ -1735,8 +3341,20 @@ export async function createApp() {
     return out;
   }
 
-  async function fetchPublicFirestoreDoc(collectionPath: string, docId: string): Promise<Record<string, unknown> | null> {
+  const firestoreMissingDocCache = new Map<string, number>();
+
+  async function fetchPublicFirestoreDoc(
+    collectionPath: string,
+    docId: string,
+    bypassNegativeCache = false
+  ): Promise<Record<string, unknown> | null> {
     if (!firebaseProjectId) return null;
+    const cacheKey = `${collectionPath}/${docId}`;
+    const missingUntil = firestoreMissingDocCache.get(cacheKey);
+    if (!bypassNegativeCache && missingUntil && Date.now() < missingUntil) {
+      return null;
+    }
+
     const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/${collectionPath}/${encodeURIComponent(docId)}`;
     try {
       const r = await fetch(endpoint, {
@@ -1744,7 +3362,12 @@ export async function createApp() {
         redirect: 'error',
         signal: AbortSignal.timeout(5000),
       });
+      if (r.status === 404) {
+        firestoreMissingDocCache.set(cacheKey, Date.now() + 300_000);
+        return null;
+      }
       if (!r.ok) return null;
+      firestoreMissingDocCache.delete(cacheKey);
       const json = await r.json();
       return decodeFirestoreFields(json);
     } catch {
@@ -1757,6 +3380,52 @@ export async function createApp() {
     pageSize = 50
   ): Promise<Array<{ id: string; fields: Record<string, unknown> }>> {
     if (!firebaseProjectId) return [];
+    // Firestore rules allow listing customBooks (enabled == true), portalAnnouncements (active == true), and leaderboardProfiles (isPublic == true)
+    if (collectionPath === 'customBooks' || collectionPath === 'portalAnnouncements' || collectionPath === 'leaderboardProfiles') {
+      const filterField =
+        collectionPath === 'customBooks'
+          ? 'enabled'
+          : collectionPath === 'portalAnnouncements'
+            ? 'active'
+            : 'isPublic';
+      const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:runQuery`;
+      try {
+        const r = await fetch(queryUrl, {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: collectionPath }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: filterField },
+                  op: 'EQUAL',
+                  value: { booleanValue: true },
+                },
+              },
+              limit: Math.max(1, Math.min(200, pageSize)),
+            },
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!r.ok) return [];
+        const rows = (await r.json()) as Array<{ document?: { name?: string; fields?: Record<string, unknown> } }>;
+        if (!Array.isArray(rows)) return [];
+        return rows
+          .map((row) => {
+            const docItem = row?.document;
+            if (!docItem) return null;
+            const id = typeof docItem.name === 'string' ? docItem.name.split('/').pop() || '' : '';
+            const fields = decodeFirestoreFields(docItem);
+            return id && fields ? { id, fields } : null;
+          })
+          .filter((x): x is { id: string; fields: Record<string, unknown> } => Boolean(x));
+      } catch {
+        return [];
+      }
+    }
+
     const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/${collectionPath}?pageSize=${pageSize}`;
     try {
       const r = await fetch(endpoint, {
@@ -1903,20 +3572,25 @@ export async function createApp() {
   }
 
   let lastFirestoreHydrateAt = 0;
+  let lastKeyFirestoreUpdatedMs = 0;
   async function hydrateStoreFromPublicFirestore(force = false): Promise<void> {
     if (!firebaseProjectId) return;
     const now = Date.now();
-    if (!force && now - lastFirestoreHydrateAt < 4_000) return;
+    if (!force && now - lastFirestoreHydrateAt < 60_000) return;
     lastFirestoreHydrateAt = now;
 
-    const [fsSite, fsKey, fsCustomBooks, fsBroadcast] = await Promise.all([
-      fetchPublicFirestoreDoc('siteSettings', 'main'),
-      fetchPublicFirestoreDoc('keySettings', 'main'),
+    const [fsSite, fsKey, fsCustomBooks, fsBroadcast, fsVoice, fsAnnouncements, fsLeaderboard, fsCategories] = await Promise.all([
+      fetchPublicFirestoreDoc('siteSettings', 'main', force),
+      fetchPublicFirestoreDoc('keySettings', 'main', force),
       listPublicFirestoreCollection('customBooks', 50),
-      fetchPublicFirestoreDoc('portalBroadcasts', 'latest'),
+      fetchPublicFirestoreDoc('portalBroadcasts', 'latest', force),
+      fetchPublicFirestoreDoc('voiceSettings', 'main', force),
+      listPublicFirestoreCollection('portalAnnouncements', 50),
+      listPublicFirestoreCollection('leaderboardProfiles', 200),
+      fetchPublicFirestoreDoc('categorySettings', 'main', force),
     ]);
 
-    if (!fsSite && !fsKey && fsCustomBooks.length === 0 && !fsBroadcast) return;
+    if (!fsSite && !fsKey && fsCustomBooks.length === 0 && !fsBroadcast && !fsVoice && fsAnnouncements.length === 0 && fsLeaderboard.length === 0 && !fsCategories) return;
 
     await withTransaction((draft) => {
       if (fsSite) {
@@ -2064,41 +3738,77 @@ export async function createApp() {
             ownerRole: typeof fsSite.ownerRole === 'string' ? fsSite.ownerRole.slice(0, 80) : draft.siteSettings.ownerRole,
             ownerBio: typeof fsSite.ownerBio === 'string' ? fsSite.ownerBio.slice(0, 240) : draft.siteSettings.ownerBio,
             ownerPhotoUrl: safeAsset(fsSite.ownerPhotoUrl, draft.siteSettings.ownerPhotoUrl),
+            adsenseEnabled:
+              typeof fsSite.adsenseEnabled === 'boolean'
+                ? fsSite.adsenseEnabled
+                : draft.siteSettings.adsenseEnabled !== false,
+            adsenseClientId: sanitizeAdClientId(
+              fsSite.adsenseClientId,
+              draft.siteSettings.adsenseClientId || DEFAULT_AD_CLIENT_ID
+            ),
+            adsAutoAdsEnabled:
+              typeof fsSite.adsAutoAdsEnabled === 'boolean'
+                ? fsSite.adsAutoAdsEnabled
+                : draft.siteSettings.adsAutoAdsEnabled !== false,
+            adsTestMode:
+              typeof fsSite.adsTestMode === 'boolean'
+                ? fsSite.adsTestMode
+                : Boolean(draft.siteSettings.adsTestMode),
+            adsHideDuringMock:
+              typeof fsSite.adsHideDuringMock === 'boolean'
+                ? fsSite.adsHideDuringMock
+                : draft.siteSettings.adsHideDuringMock !== false,
+            adsHideInAdmin:
+              typeof fsSite.adsHideInAdmin === 'boolean'
+                ? fsSite.adsHideInAdmin
+                : draft.siteSettings.adsHideInAdmin !== false,
+            adsTxtContent: sanitizeAdsTxt(
+              fsSite.adsTxtContent,
+              draft.siteSettings.adsTxtContent || ''
+            ),
+            adsPlacements: sanitizeAdPlacements(
+              fsSite.adsPlacements,
+              draft.siteSettings.adsPlacements || DEFAULT_AD_PLACEMENTS
+            ),
             updatedAt: typeof fsSite.updatedAt === 'string' ? fsSite.updatedAt : draft.siteSettings.updatedAt,
           };
         }
       }
       if (fsKey) {
-        draft.keySettings = {
-          arolinksEnabled: typeof fsKey.arolinksEnabled === 'boolean' ? fsKey.arolinksEnabled : draft.keySettings.arolinksEnabled,
-          keyGenerationEnabled: typeof fsKey.keyGenerationEnabled === 'boolean' ? fsKey.keyGenerationEnabled : draft.keySettings.keyGenerationEnabled,
-          keyVerificationRequired:
-            typeof fsKey.keyVerificationRequired === 'boolean'
-              ? fsKey.keyVerificationRequired
-              : draft.keySettings.keyVerificationRequired,
-          botProtectionEnabled:
-            typeof fsKey.botProtectionEnabled === 'boolean'
-              ? fsKey.botProtectionEnabled
-              : draft.keySettings.botProtectionEnabled,
-          adPageCount:
-            typeof fsKey.adPageCount === 'number' && fsKey.adPageCount >= 1 && fsKey.adPageCount <= 15
-              ? Math.floor(fsKey.adPageCount)
-              : draft.keySettings.adPageCount,
-          defaultDurationDays:
-            typeof fsKey.defaultDurationDays === 'number' && fsKey.defaultDurationDays >= 0 && fsKey.defaultDurationDays <= 3650
-              ? Math.floor(fsKey.defaultDurationDays)
-              : draft.keySettings.defaultDurationDays,
-          customDurationDays:
-            typeof fsKey.customDurationDays === 'number' && fsKey.customDurationDays >= 0 && fsKey.customDurationDays <= 3650
-              ? Math.floor(fsKey.customDurationDays)
-              : draft.keySettings.customDurationDays,
-          singleDeviceBinding:
-            typeof fsKey.singleDeviceBinding === 'boolean' ? fsKey.singleDeviceBinding : draft.keySettings.singleDeviceBinding,
-          maxActivationsPerKey:
-            typeof fsKey.maxActivationsPerKey === 'number' && fsKey.maxActivationsPerKey >= 1 && fsKey.maxActivationsPerKey <= 100
-              ? Math.floor(fsKey.maxActivationsPerKey)
-              : draft.keySettings.maxActivationsPerKey,
-        };
+        const fsKeyMs = typeof fsKey.updatedAt === 'string' ? Date.parse(fsKey.updatedAt) || 0 : 0;
+        if (fsKeyMs >= lastKeyFirestoreUpdatedMs || lastKeyFirestoreUpdatedMs === 0) {
+          if (fsKeyMs > 0) lastKeyFirestoreUpdatedMs = fsKeyMs;
+          draft.keySettings = {
+            arolinksEnabled: typeof fsKey.arolinksEnabled === 'boolean' ? fsKey.arolinksEnabled : draft.keySettings.arolinksEnabled,
+            keyGenerationEnabled: typeof fsKey.keyGenerationEnabled === 'boolean' ? fsKey.keyGenerationEnabled : draft.keySettings.keyGenerationEnabled,
+            keyVerificationRequired:
+              typeof fsKey.keyVerificationRequired === 'boolean'
+                ? fsKey.keyVerificationRequired
+                : draft.keySettings.keyVerificationRequired,
+            botProtectionEnabled:
+              typeof fsKey.botProtectionEnabled === 'boolean'
+                ? fsKey.botProtectionEnabled
+                : draft.keySettings.botProtectionEnabled,
+            adPageCount:
+              typeof fsKey.adPageCount === 'number' && fsKey.adPageCount >= 1 && fsKey.adPageCount <= 15
+                ? Math.floor(fsKey.adPageCount)
+                : draft.keySettings.adPageCount,
+            defaultDurationDays:
+              typeof fsKey.defaultDurationDays === 'number' && fsKey.defaultDurationDays >= 0 && fsKey.defaultDurationDays <= 3650
+                ? Math.floor(fsKey.defaultDurationDays)
+                : draft.keySettings.defaultDurationDays,
+            customDurationDays:
+              typeof fsKey.customDurationDays === 'number' && fsKey.customDurationDays >= 0 && fsKey.customDurationDays <= 3650
+                ? Math.floor(fsKey.customDurationDays)
+                : draft.keySettings.customDurationDays,
+            singleDeviceBinding:
+              typeof fsKey.singleDeviceBinding === 'boolean' ? fsKey.singleDeviceBinding : draft.keySettings.singleDeviceBinding,
+            maxActivationsPerKey:
+              typeof fsKey.maxActivationsPerKey === 'number' && fsKey.maxActivationsPerKey >= 1 && fsKey.maxActivationsPerKey <= 100
+                ? Math.floor(fsKey.maxActivationsPerKey)
+                : draft.keySettings.maxActivationsPerKey,
+          };
+        }
       }
       for (const item of fsCustomBooks) {
         const sanitized = sanitizeCustomBookFromUnknown(item.id, item.fields, draft.customBooks[item.id]?.createdAt);
@@ -2148,6 +3858,132 @@ export async function createApp() {
           };
         }
       }
+      if (fsVoice) {
+        const fsVoiceMs = typeof fsVoice.updatedAt === 'string' ? Date.parse(fsVoice.updatedAt) || 0 : 0;
+        const localVoiceMs = draft.voiceSettings?.updatedAt ? Date.parse(draft.voiceSettings.updatedAt) || 0 : 0;
+        if (!draft.voiceSettings || fsVoiceMs >= localVoiceMs || localVoiceMs === 0) {
+          const base = draft.voiceSettings || defaultVoiceSettings();
+          draft.voiceSettings = {
+            loadingVoice: sanitizeVoiceSlot(fsVoice.loadingVoice, base.loadingVoice),
+            keyVerifyVoice: sanitizeVoiceSlot(fsVoice.keyVerifyVoice, base.keyVerifyVoice),
+            updatedAt: typeof fsVoice.updatedAt === 'string' ? fsVoice.updatedAt : base.updatedAt || new Date().toISOString(),
+          };
+        }
+      }
+      if (fsAnnouncements.length > 0) {
+        const currentList = Array.isArray(draft.announcements) ? [...draft.announcements] : [];
+        const byId = new Map<string, AnnouncementRecord>();
+        for (const existingAnn of currentList) {
+          byId.set(existingAnn.id, existingAnn);
+        }
+        for (const item of fsAnnouncements) {
+          const id = sanitizeId(item.id, 80);
+          const f = item.fields;
+          if (!id || !f) continue;
+          const existing = byId.get(id);
+          const fsMs = typeof f.updatedAt === 'string' ? Date.parse(f.updatedAt) || 0 : 0;
+          const localMs = existing?.updatedAt ? Date.parse(existing.updatedAt) || 0 : 0;
+          if (!existing || fsMs >= localMs) {
+            const safeUrl = (v: unknown) =>
+              typeof v === 'string' && v.trim() && isSafeStoredUrl(v.trim(), true) ? v.trim().slice(0, 500) : '';
+            byId.set(id, {
+              id,
+              title: typeof f.title === 'string' ? f.title.slice(0, 140) : existing?.title || '',
+              message: typeof f.message === 'string' ? f.message.slice(0, 2000) : existing?.message || '',
+              priority: sanitizePriority(f.priority ?? existing?.priority),
+              blinkFast: typeof f.blinkFast === 'boolean' ? f.blinkFast : Boolean(existing?.blinkFast),
+              autoPopup: typeof f.autoPopup === 'boolean' ? f.autoPopup : existing?.autoPopup !== false,
+              dismissible: typeof f.dismissible === 'boolean' ? f.dismissible : existing?.dismissible !== false,
+              closeDelaySeconds:
+                typeof f.closeDelaySeconds === 'number' && Number.isFinite(f.closeDelaySeconds)
+                  ? Math.max(0, Math.min(15, Math.floor(f.closeDelaySeconds)))
+                  : existing?.closeDelaySeconds || 0,
+              imageUrl: safeUrl(f.imageUrl),
+              audioUrl: safeUrl(f.audioUrl),
+              audioMimeType: typeof f.audioMimeType === 'string' ? f.audioMimeType.slice(0, 60) : existing?.audioMimeType || '',
+              audioDurationSec:
+                typeof f.audioDurationSec === 'number' && Number.isFinite(f.audioDurationSec)
+                  ? Math.max(0, Math.min(3600, Math.floor(f.audioDurationSec)))
+                  : existing?.audioDurationSec || 0,
+              audioFileName: typeof f.audioFileName === 'string' ? f.audioFileName.slice(0, 120) : existing?.audioFileName || '',
+              autoPlayAudio: typeof f.autoPlayAudio === 'boolean' ? f.autoPlayAudio : existing?.autoPlayAudio !== false,
+              ctaLabel: typeof f.ctaLabel === 'string' ? f.ctaLabel.slice(0, 60) : existing?.ctaLabel || '',
+              ctaUrl: safeUrl(f.ctaUrl),
+              active: typeof f.active === 'boolean' ? f.active : true,
+              pinned: typeof f.pinned === 'boolean' ? f.pinned : Boolean(existing?.pinned),
+              expiresAt: typeof f.expiresAt === 'string' ? f.expiresAt.slice(0, 60) : existing?.expiresAt || '',
+              likesCount: Math.max(
+                existing?.likesCount || 0,
+                typeof f.likesCount === 'number' && Number.isFinite(f.likesCount) ? Math.max(0, Math.floor(f.likesCount)) : 0
+              ),
+              likedDeviceIds: Array.isArray(existing?.likedDeviceIds) ? existing!.likedDeviceIds : [],
+              viewsCount: Math.max(
+                existing?.viewsCount || 0,
+                typeof f.viewsCount === 'number' && Number.isFinite(f.viewsCount) ? Math.max(0, Math.floor(f.viewsCount)) : 0
+              ),
+              audioPlaysCount: Math.max(
+                existing?.audioPlaysCount || 0,
+                typeof f.audioPlaysCount === 'number' && Number.isFinite(f.audioPlaysCount)
+                  ? Math.max(0, Math.floor(f.audioPlaysCount))
+                  : 0
+              ),
+              createdAt: typeof f.createdAt === 'string' && f.createdAt ? f.createdAt.slice(0, 60) : existing?.createdAt || new Date().toISOString(),
+              updatedAt: typeof f.updatedAt === 'string' && f.updatedAt ? f.updatedAt.slice(0, 60) : existing?.updatedAt || new Date().toISOString(),
+              publishedAt: typeof f.publishedAt === 'string' && f.publishedAt ? f.publishedAt.slice(0, 60) : existing?.publishedAt || new Date().toISOString(),
+              createdBy: existing?.createdBy || 'cloud',
+            });
+          }
+        }
+        draft.announcements = Array.from(byId.values()).slice(0, 100);
+      }
+      if (fsLeaderboard.length > 0) {
+        if (!draft.leaderboardProfiles) draft.leaderboardProfiles = {};
+        for (const item of fsLeaderboard) {
+          const playerId = sanitizeId(item.id, 128);
+          const f = item.fields;
+          if (!playerId || !f) continue;
+          const displayName = typeof f.displayName === 'string' ? f.displayName.trim().slice(0, 40) : '';
+          if (displayName.length < 2) continue;
+          const existing = draft.leaderboardProfiles[playerId];
+          const fsMs = typeof f.updatedAt === 'string' ? Date.parse(f.updatedAt) || 0 : 0;
+          const localMs = existing?.updatedAt ? Date.parse(existing.updatedAt) || 0 : 0;
+          if (!existing || fsMs > localMs) {
+            draft.leaderboardProfiles[playerId] = {
+              playerId,
+              playerTag: typeof f.playerTag === 'string' ? f.playerTag.slice(0, 32) : existing?.playerTag || `RKX-${playerId.slice(-4).toUpperCase()}`,
+              deviceIdHash: existing?.deviceIdHash || '',
+              displayName,
+              avatarColor: typeof f.avatarColor === 'string' ? f.avatarColor.slice(0, 24) : existing?.avatarColor || '#06b6d4',
+              isPublic: f.isPublic !== false,
+              totalMocks: Math.max(existing?.totalMocks || 0, Math.floor(Number(f.totalMocks) || 0)),
+              totalQuestions: Math.max(existing?.totalQuestions || 0, Math.floor(Number(f.totalQuestions) || 0)),
+              totalCorrect: Math.max(existing?.totalCorrect || 0, Math.floor(Number(f.totalCorrect) || 0)),
+              totalWrong: Math.max(existing?.totalWrong || 0, Math.floor(Number(f.totalWrong) || 0)),
+              totalScore: Math.max(existing?.totalScore || 0, Number(f.totalScore) || 0),
+              bestScore: Math.max(existing?.bestScore || 0, Number(f.bestScore) || 0),
+              avgAccuracy: Math.max(0, Math.min(100, Math.round(Number(f.avgAccuracy) || existing?.avgAccuracy || 0))),
+              totalUsageSeconds: Math.max(existing?.totalUsageSeconds || 0, Math.floor(Number(f.totalUsageSeconds) || 0)),
+              currentStreak: Math.max(existing?.currentStreak || 0, Math.floor(Number(f.currentStreak) || 0)),
+              longestStreak: Math.max(existing?.longestStreak || 0, Math.floor(Number(f.longestStreak) || 0)),
+              activeDays: Math.max(existing?.activeDays || 0, Math.floor(Number(f.activeDays) || 0)),
+              lastActiveDateIst: existing?.lastActiveDateIst || '',
+              dailyBuckets: existing?.dailyBuckets || {},
+              rankScore: Math.max(existing?.rankScore || 0, Math.round(Number(f.rankScore) || 0)),
+              lastActiveAt: typeof f.lastActiveAt === 'string' && f.lastActiveAt ? f.lastActiveAt.slice(0, 60) : existing?.lastActiveAt || new Date().toISOString(),
+              createdAt: existing?.createdAt || new Date().toISOString(),
+              updatedAt: typeof f.updatedAt === 'string' && f.updatedAt ? f.updatedAt.slice(0, 60) : new Date().toISOString(),
+            };
+          }
+        }
+      }
+
+      if (fsCategories) {
+        const fsCatMs = typeof fsCategories.updatedAt === 'string' ? Date.parse(fsCategories.updatedAt) || 0 : 0;
+        const localCatMs = draft.categorySettings?.updatedAt ? Date.parse(draft.categorySettings.updatedAt) || 0 : 0;
+        if (fsCatMs >= localCatMs || localCatMs === 0) {
+          draft.categorySettings = sanitizeCategorySettings(fsCategories);
+        }
+      }
     }).catch(() => {
       // ignore hydration race
     });
@@ -2171,23 +4007,201 @@ export async function createApp() {
 
   const liveVisitorClients = new Map<string, LiveVisitorClient>();
 
-  function formatUaShort(ua: string): string {
+  function parseUaDetails(ua: string): {
+    deviceType: 'mobile' | 'desktop' | 'tablet';
+    browser: string;
+    os: string;
+    short: string;
+  } {
     const clean = (ua || '').trim();
-    if (!clean) return 'Unknown Browser';
-    let os = 'Desktop';
+    if (!clean) return { deviceType: 'desktop', browser: 'Other', os: 'Other', short: 'Unknown Browser' };
+    let deviceType: 'mobile' | 'desktop' | 'tablet' = 'desktop';
+    if (/ipad|tablet|(android(?!.*mobile))/i.test(clean)) deviceType = 'tablet';
+    else if (/mobi|iphone|ipod|android|opera mini|iemobile/i.test(clean)) deviceType = 'mobile';
+
+    let os = 'Other';
     if (/android/i.test(clean)) os = 'Android';
     else if (/iphone|ipad|ipod/i.test(clean)) os = 'iOS';
     else if (/windows/i.test(clean)) os = 'Windows';
     else if (/mac os x|macintosh/i.test(clean)) os = 'macOS';
     else if (/linux/i.test(clean)) os = 'Linux';
 
-    let browser = 'Browser';
+    let browser = 'Other';
     if (/edg\//i.test(clean)) browser = 'Edge';
     else if (/opr\/|opera/i.test(clean)) browser = 'Opera';
     else if (/chrome|crios/i.test(clean)) browser = 'Chrome';
     else if (/firefox|fxios/i.test(clean)) browser = 'Firefox';
     else if (/safari/i.test(clean)) browser = 'Safari';
-    return `${browser} · ${os}`;
+
+    return {
+      deviceType,
+      browser,
+      os,
+      short: `${browser === 'Other' ? 'Browser' : browser} · ${os === 'Other' ? 'Desktop' : os}`,
+    };
+  }
+
+  function ensureTrafficStats(): TrafficStatsState {
+    if (!storeState.trafficStats) {
+      storeState.trafficStats = defaultTrafficStats();
+    }
+    const ts = storeState.trafficStats;
+    const today = getIstDateKey();
+    if (ts.todayDate !== today) {
+      ts.todayDate = today;
+      ts.todayUniqueDeviceIds = [];
+      ts.hourlyToday = {};
+    }
+    return ts;
+  }
+
+  let trafficSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleTrafficPersist() {
+    if (trafficSaveTimer) return;
+    trafficSaveTimer = setTimeout(() => {
+      trafficSaveTimer = null;
+      try {
+        persistStore(storeState);
+      } catch {
+        // ignore transient write errors
+      }
+    }, 8_000);
+    trafficSaveTimer.unref?.();
+  }
+
+  const lastVisitSessionByDevice = new Map<string, { visitId: string; startedAtMs: number; lastSeenMs: number }>();
+  const VISIT_SESSION_WINDOW_MS = 30 * 60_000;
+
+  function recordTrafficVisit(deviceId: string, view: string, ua: string, activated: boolean): string {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ts = ensureTrafficStats();
+    const parsedUa = parseUaDetails(ua);
+    const todayKey = getIstDateKey(nowMs);
+    const hourKey = getIstHourKey(nowMs);
+
+    const prevSession = lastVisitSessionByDevice.get(deviceId);
+    const isSameRecentSession = Boolean(prevSession && nowMs - prevSession.lastSeenMs < VISIT_SESSION_WINDOW_MS);
+
+    let bucket = ts.dailyBuckets[todayKey];
+    if (!bucket) {
+      bucket = { visits: 0, uniqueCount: 0, peakOnline: 0 };
+      ts.dailyBuckets[todayKey] = bucket;
+      // Keep last 35 days only
+      const sortedKeys = Object.keys(ts.dailyBuckets).sort();
+      while (sortedKeys.length > 35) {
+        const dropKey = sortedKeys.shift();
+        if (dropKey) delete ts.dailyBuckets[dropKey];
+      }
+    }
+
+    if (isSameRecentSession && prevSession) {
+      prevSession.lastSeenMs = nowMs;
+      const existingLog = ts.recentVisits.find((v) => v.id === prevSession.visitId);
+      if (existingLog) {
+        existingLog.lastSeenAt = nowIso;
+        existingLog.durationSec = Math.max(existingLog.durationSec, Math.round((nowMs - Date.parse(existingLog.startedAt)) / 1000));
+        existingLog.view = view;
+        existingLog.activated = activated;
+      }
+      scheduleTrafficPersist();
+      return prevSession.visitId;
+    }
+
+    const isReturning = ts.knownDeviceIds.includes(deviceId);
+    if (!isReturning) {
+      ts.totalUniqueVisitors += 1;
+      ts.knownDeviceIds.push(deviceId);
+      if (ts.knownDeviceIds.length > 5000) {
+        ts.knownDeviceIds.splice(0, ts.knownDeviceIds.length - 5000);
+      }
+    }
+    if (!ts.todayUniqueDeviceIds.includes(deviceId)) {
+      ts.todayUniqueDeviceIds.push(deviceId);
+      if (ts.todayUniqueDeviceIds.length > 5000) {
+        ts.todayUniqueDeviceIds.splice(0, ts.todayUniqueDeviceIds.length - 5000);
+      }
+      bucket.uniqueCount = ts.todayUniqueDeviceIds.length;
+    }
+
+    ts.totalVisits += 1;
+    bucket.visits += 1;
+    ts.hourlyToday[hourKey] = (ts.hourlyToday[hourKey] || 0) + 1;
+    ts.deviceBreakdown[parsedUa.deviceType] = (ts.deviceBreakdown[parsedUa.deviceType] || 0) + 1;
+    ts.browserBreakdown[parsedUa.browser] = (ts.browserBreakdown[parsedUa.browser] || 0) + 1;
+    ts.osBreakdown[parsedUa.os] = (ts.osBreakdown[parsedUa.os] || 0) + 1;
+
+    const visitId = `vst_${crypto.randomBytes(6).toString('hex')}`;
+    ts.recentVisits.unshift({
+      id: visitId,
+      deviceId,
+      view,
+      userAgentShort: parsedUa.short,
+      deviceType: parsedUa.deviceType,
+      browser: parsedUa.browser,
+      os: parsedUa.os,
+      startedAt: nowIso,
+      lastSeenAt: nowIso,
+      durationSec: 0,
+      isReturning,
+      activated,
+    });
+    if (ts.recentVisits.length > 60) {
+      ts.recentVisits.length = 60;
+    }
+
+    lastVisitSessionByDevice.set(deviceId, { visitId, startedAtMs: nowMs, lastSeenMs: nowMs });
+    if (lastVisitSessionByDevice.size > 5000) {
+      const oldestKey = lastVisitSessionByDevice.keys().next().value;
+      if (oldestKey) lastVisitSessionByDevice.delete(oldestKey);
+    }
+
+    scheduleTrafficPersist();
+    return visitId;
+  }
+
+  function updateOnlinePeaksAndCounts(onlineCount: number) {
+    const ts = ensureTrafficStats();
+    const todayKey = getIstDateKey();
+    if (!ts.dailyBuckets[todayKey]) {
+      ts.dailyBuckets[todayKey] = { visits: 0, uniqueCount: ts.todayUniqueDeviceIds.length, peakOnline: 0 };
+    }
+    let changed = false;
+    if (onlineCount > ts.peakOnline) {
+      ts.peakOnline = onlineCount;
+      ts.peakOnlineAt = new Date().toISOString();
+      changed = true;
+    }
+    if (onlineCount > ts.dailyBuckets[todayKey].peakOnline) {
+      ts.dailyBuckets[todayKey].peakOnline = onlineCount;
+      changed = true;
+    }
+    if (changed) scheduleTrafficPersist();
+  }
+
+  function getUniqueOnlineCount(): number {
+    const unique = new Set<string>();
+    for (const c of liveVisitorClients.values()) {
+      unique.add(c.deviceId);
+    }
+    return unique.size;
+  }
+
+  let presenceBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  function broadcastPresenceUpdate() {
+    if (presenceBroadcastTimer) return;
+    presenceBroadcastTimer = setTimeout(() => {
+      presenceBroadcastTimer = null;
+      const onlineCount = getUniqueOnlineCount();
+      broadcastVisitorEvent('presence_update', {
+        onlineCount,
+      });
+    }, 600);
+    presenceBroadcastTimer.unref?.();
+  }
+
+  function formatUaShort(ua: string): string {
+    return parseUaDetails(ua).short;
   }
 
   function broadcastVisitorEvent(
@@ -2263,11 +4277,36 @@ export async function createApp() {
     }
   }, 25_000).unref();
 
-  app.get('/api/public/events', (req, res) => {
+  const presenceStreamLimiter = createRateLimiter('presence', 120, 60_000);
+
+  app.get('/api/public/presence', presenceStreamLimiter, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      onlineCount: getUniqueOnlineCount(),
+    });
+  });
+
+  const sseIpCounts = new Map<string, number>();
+
+  app.get('/api/public/events', presenceStreamLimiter, (req, res) => {
+    // Cap concurrent SSE streams per IP to prevent connection exhaustion
+    const connIp = getClientIp(req);
+    const shouldTrackIp = !isLocalLoopbackIp(connIp);
+    if (shouldTrackIp) {
+      const activeCount = sseIpCounts.get(connIp) || 0;
+      if (activeCount >= 10) {
+        res.status(429).json({ error: 'Too many live connections from this network.' });
+        return;
+      }
+      sseIpCounts.set(connIp, activeCount + 1);
+    }
     const rawDid = sanitizeId(req.query.deviceId) || `guest_${crypto.randomBytes(4).toString('hex')}`;
     const viewRaw = typeof req.query.view === 'string' ? req.query.view.trim().slice(0, 32) : 'portal';
+    const uaRaw = req.get('user-agent') || '';
     const clientId = `cli_${crypto.randomBytes(8).toString('hex')}`;
     const nowIso = new Date().toISOString();
+    const safeView = viewRaw || 'portal';
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2278,25 +4317,54 @@ export async function createApp() {
     const client: LiveVisitorClient = {
       clientId,
       deviceId: rawDid,
-      view: viewRaw || 'portal',
-      userAgentShort: formatUaShort(req.get('user-agent') || ''),
+      view: safeView,
+      userAgentShort: formatUaShort(uaRaw),
       connectedAt: nowIso,
       lastSeenAt: nowIso,
       res,
     };
     liveVisitorClients.set(clientId, client);
 
+    const bypassKeys = storeState.keySettings.keyVerificationRequired === false;
+    const actSt = getDeviceActivationStatus(storeState, rawDid);
+    const isActivated = Boolean(actSt.activated || (bypassKeys && !actSt.blocked));
+    const visitId = recordTrafficVisit(rawDid, safeView, uaRaw, isActivated);
+    const onlineCount = getUniqueOnlineCount();
+    updateOnlinePeaksAndCounts(onlineCount);
+
     res.write(
       `event: connected\ndata: ${JSON.stringify({
         clientId,
         deviceId: rawDid,
         serverTime: nowIso,
+        onlineCount,
         liveBroadcast: storeState.liveBroadcast,
+        activeAnnouncements: getActivePublicAnnouncements(rawDid),
+        voiceSettings: storeState.voiceSettings || defaultVoiceSettings(),
       })}\n\n`
     );
+    broadcastPresenceUpdate();
 
     req.on('close', () => {
       liveVisitorClients.delete(clientId);
+      if (shouldTrackIp) {
+        const nextCount = (sseIpCounts.get(connIp) || 1) - 1;
+        if (nextCount <= 0) sseIpCounts.delete(connIp);
+        else sseIpCounts.set(connIp, nextCount);
+      }
+      const disconnectMs = Date.now();
+      const visitEntry = ensureTrafficStats().recentVisits.find((v) => v.id === visitId);
+      if (visitEntry) {
+        visitEntry.lastSeenAt = new Date(disconnectMs).toISOString();
+        visitEntry.durationSec = Math.max(
+          visitEntry.durationSec,
+          Math.round((disconnectMs - Date.parse(visitEntry.startedAt)) / 1000)
+        );
+        scheduleTrafficPersist();
+      }
+      const sess = lastVisitSessionByDevice.get(rawDid);
+      if (sess) sess.lastSeenMs = disconnectMs;
+      broadcastPresenceUpdate();
     });
   });
 
@@ -2310,7 +4378,7 @@ export async function createApp() {
     const sendImageBytes = (mimeType: string, buf: Buffer) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', 'sandbox');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.type(mimeType).send(buf);
     };
@@ -2376,7 +4444,8 @@ export async function createApp() {
     (_req, res, next) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', 'sandbox');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+      res.setHeader('X-Robots-Tag', 'noindex, noarchive, nosnippet, noimageindex');
       next();
     },
     express.static(UPLOADS_DIR, { maxAge: '7d', dotfiles: 'deny' }),
@@ -2398,11 +4467,1440 @@ export async function createApp() {
     }
   );
 
-  const publicApiLimiter = createRateLimiter('public', 90, 60_000);
-  const statusPollLimiter = createRateLimiter('status_poll', 180, 60_000);
-  const sessionStartLimiter = createRateLimiter('session_start', 12, 10 * 60_000);
-  const activateLimiter = createRateLimiter('activate', 20, 5 * 60_000);
-  const adminLimiter = createRateLimiter('admin', 120, 60_000);
+  const publicApiLimiter = createRateLimiter('public', 240, 60_000);
+  const statusPollLimiter = createRateLimiter('status_poll', 300, 60_000);
+  const sessionStartLimiter = createRateLimiter('session_start', 20, 10 * 60_000);
+  const activateLimiter = createRateLimiter('activate', 30, 5 * 60_000);
+  const adminLimiter = createRateLimiter('admin', 240, 60_000);
+
+  const contentScrapeBuckets = new Map<string, number[]>();
+  const contentScrapeLimiter: express.RequestHandler = (req, res, next) => {
+    const ip = getClientIp(req);
+    if (isLocalLoopbackIp(ip)) {
+      next();
+      return;
+    }
+    const maxPerMin = storeState.securityShield?.underAttackMode ? 18 : 45;
+    const now = Date.now();
+    if (contentScrapeBuckets.size > 4000) {
+      pruneRateMap(contentScrapeBuckets, 60_000);
+    }
+    const hits = (contentScrapeBuckets.get(ip) || []).filter((ts) => now - ts < 60_000);
+    if (hits.length >= maxPerMin) {
+      shieldStats.totalRateBlocked += 1;
+      recordShieldEvent(
+        ip,
+        'SURGE',
+        `Bulk content scrape limit exceeded (${maxPerMin}/min)`,
+        req.path || '/api/',
+        2,
+        storeState.securityShield?.autoBanMinutes || 15
+      );
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({
+        error: 'Rate limit exceeded. Automated bulk downloading is blocked.',
+        code: 'SCRAPE_RATE_LIMIT',
+      });
+      return;
+    }
+    hits.push(now);
+    contentScrapeBuckets.set(ip, hits);
+    next();
+  };
+
+  // Real NCERT Textbook PDF Catalog & Streaming Proxy (strictly allowlisted by server-side bookId/chapter)
+  interface NcertChapterEntry {
+    index: number;
+    name: string;
+    pdf: string;
+  }
+  interface NcertBookEntry {
+    id: string;
+    bookName: string;
+    classNum: string;
+    subject: string;
+    image: string;
+    chapters: NcertChapterEntry[];
+  }
+  interface NcertCatalogFile {
+    sourceUrl: string;
+    extractedAt: string;
+    totalBooks: number;
+    totalChapters: number;
+    books: NcertBookEntry[];
+  }
+
+  let ncertCache: {
+    sourceUrl: string;
+    totalBooks: number;
+    totalChapters: number;
+    classes: string[];
+    subjects: string[];
+    booksMap: Map<string, NcertBookEntry>;
+    summaryList: Array<{
+      id: string;
+      bookName: string;
+      classNum: string;
+      subject: string;
+      hasCover: boolean;
+      coverUrl: string;
+      chaptersCount: number;
+    }>;
+  } | null = null;
+
+  function isAllowedCompetishunAssetUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      return (
+        parsed.protocol === 'https:' &&
+        parsed.hostname === 'competishun.com' &&
+        parsed.pathname.startsWith('/wp-content/uploads/') &&
+        !parsed.pathname.includes('..')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function loadNcertCatalog() {
+    if (ncertCache) return ncertCache;
+    const catalogPath = path.resolve(process.cwd(), 'data', 'ncert-books.json');
+    if (!fs.existsSync(catalogPath)) {
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as NcertCatalogFile;
+    const booksMap = new Map<string, NcertBookEntry>();
+    const classSet = new Set<string>();
+    const subjectSet = new Set<string>();
+    const summaryList: Array<{
+      id: string;
+      bookName: string;
+      classNum: string;
+      subject: string;
+      hasCover: boolean;
+      coverUrl: string;
+      chaptersCount: number;
+    }> = [];
+    let totalChapters = 0;
+
+    for (const book of Array.isArray(parsed.books) ? parsed.books : []) {
+      const id = String(book?.id || '').trim();
+      if (!/^\d{1,12}$/.test(id)) continue;
+      const validChapters = (Array.isArray(book?.chapters) ? book.chapters : [])
+        .filter((ch) => ch && typeof ch.pdf === 'string' && isAllowedCompetishunAssetUrl(ch.pdf) && ch.pdf.toLowerCase().endsWith('.pdf'))
+        .map((ch, idx) => ({
+          index: idx,
+          name: String(ch.name || `Chapter ${idx + 1}`).trim() || `Chapter ${idx + 1}`,
+          pdf: ch.pdf.trim(),
+        }));
+      if (validChapters.length === 0) continue;
+      const image = typeof book?.image === 'string' && isAllowedCompetishunAssetUrl(book.image) ? book.image.trim() : '';
+      const entry: NcertBookEntry = {
+        id,
+        bookName: String(book?.bookName || 'NCERT Book').trim(),
+        classNum: String(book?.classNum || '').trim(),
+        subject: String(book?.subject || 'General').trim(),
+        image,
+        chapters: validChapters,
+      };
+      booksMap.set(id, entry);
+      if (entry.classNum) classSet.add(entry.classNum);
+      if (entry.subject) subjectSet.add(entry.subject);
+      totalChapters += validChapters.length;
+      summaryList.push({
+        id: entry.id,
+        bookName: entry.bookName,
+        classNum: entry.classNum,
+        subject: entry.subject,
+        hasCover: Boolean(entry.image),
+        coverUrl: entry.image,
+        chaptersCount: validChapters.length,
+      });
+    }
+
+    ncertCache = {
+      sourceUrl: parsed.sourceUrl || 'https://competishun.com/ncert-textbook-pdf/',
+      totalBooks: summaryList.length,
+      totalChapters,
+      classes: [...classSet].sort((a, b) => Number(b) - Number(a)),
+      subjects: [...subjectSet].sort((a, b) => a.localeCompare(b)),
+      booksMap,
+      summaryList,
+    };
+    return ncertCache;
+  }
+
+  function makeSafePdfDownloadFilename(bookName: string, classNum: string, chapterName: string): { ascii: string; utf8: string } {
+    const cleanBase = `NCERT_Class${classNum || 'X'}_${bookName}_${chapterName}`
+      .replace(/[\r\n\t/\\:*?"<>|]+/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 120);
+    const asciiBase = cleanBase.replace(/[^\x20-\x7E]+/g, '').replace(/_+/g, '_').replace(/^_|_$/g, '') || 'NCERT_Chapter';
+    const utf8 = `${cleanBase || 'NCERT_Chapter'}.pdf`;
+    const ascii = `${asciiBase.slice(0, 100)}.pdf`;
+    return { ascii, utf8 };
+  }
+
+  app.get('/api/ncert/catalog', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, (_req, res) => {
+    try {
+      const cat = loadNcertCatalog();
+      if (!cat) {
+        res.status(503).json({ error: 'NCERT catalog is not available on the server.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.json({
+        sourceUrl: cat.sourceUrl,
+        totalBooks: cat.totalBooks,
+        totalChapters: cat.totalChapters,
+        totalSubjects: cat.subjects.length,
+        classes: cat.classes,
+        subjects: cat.subjects,
+        books: cat.summaryList,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load NCERT catalog.' });
+    }
+  });
+
+  app.get('/api/ncert/books/:bookId', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, (req, res) => {
+    try {
+      const bookId = String(req.params.bookId || '').trim();
+      if (!/^\d{1,12}$/.test(bookId)) {
+        res.status(400).json({ error: 'Invalid book ID.' });
+        return;
+      }
+      const cat = loadNcertCatalog();
+      const book = cat?.booksMap.get(bookId);
+      if (!book) {
+        res.status(404).json({ error: 'NCERT book not found.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.json({
+        id: book.id,
+        bookName: book.bookName,
+        classNum: book.classNum,
+        subject: book.subject,
+        hasCover: Boolean(book.image),
+        coverUrl: book.image,
+        chaptersCount: book.chapters.length,
+        chapters: book.chapters.map((ch) => ({
+          index: ch.index,
+          name: ch.name,
+          directUrl: ch.pdf,
+          viewUrl: `/api/ncert/pdf?bookId=${encodeURIComponent(book.id)}&chapter=${ch.index}&mode=inline`,
+          downloadUrl: `/api/ncert/pdf?bookId=${encodeURIComponent(book.id)}&chapter=${ch.index}&mode=download`,
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load NCERT book details.' });
+    }
+  });
+
+  app.get('/api/ncert/cover', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const bookId = String(req.query.bookId || '').trim();
+    if (!/^\d{1,12}$/.test(bookId)) {
+      res.status(400).end();
+      return;
+    }
+    const cat = loadNcertCatalog();
+    const book = cat?.booksMap.get(bookId);
+    if (!book || !book.image || !isAllowedCompetishunAssetUrl(book.image)) {
+      res.status(404).end();
+      return;
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    try {
+      const upstream = await fetch(book.image, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Referer: 'https://competishun.com/ncert-textbook-pdf/',
+          Accept: 'image/webp,image/png,image/jpeg,image/*;q=0.8',
+        },
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(404).end();
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ct.startsWith('image/')) {
+        res.status(415).end();
+        return;
+      }
+      res.setHeader('Content-Type', ct.split(';')[0]);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      const len = upstream.headers.get('content-length');
+      if (len && /^\d+$/.test(len)) {
+        res.setHeader('Content-Length', len);
+      }
+      Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream).on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      }).pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  app.get('/api/ncert/pdf', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const bookId = String(req.query.bookId || '').trim();
+    const chapterRaw = String(req.query.chapter ?? '').trim();
+    const mode = req.query.mode === 'download' ? 'download' : 'inline';
+    if (!/^\d{1,12}$/.test(bookId) || !/^\d{1,4}$/.test(chapterRaw)) {
+      res.status(400).json({ error: 'Invalid bookId or chapter parameter.' });
+      return;
+    }
+    const chapterIdx = Number(chapterRaw);
+    const cat = loadNcertCatalog();
+    const book = cat?.booksMap.get(bookId);
+    const chapter = book?.chapters[chapterIdx];
+    if (!book || !chapter || !isAllowedCompetishunAssetUrl(chapter.pdf)) {
+      res.status(404).json({ error: 'PDF chapter not found.' });
+      return;
+    }
+
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Referer: 'https://competishun.com/ncert-textbook-pdf/',
+      Accept: 'application/pdf,*/*;q=0.8',
+    };
+    const rangeHdr = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    if (mode === 'inline' && /^bytes=\d*-\d*$/.test(rangeHdr)) {
+      reqHeaders.Range = rangeHdr;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30_000);
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const upstream = await fetch(chapter.pdf, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: reqHeaders,
+      });
+      if ((upstream.status !== 200 && upstream.status !== 206) || !upstream.body) {
+        res.status(upstream.status === 404 ? 404 : 502).json({ error: 'Upstream PDF could not be retrieved.' });
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('pdf') && !ct.includes('octet-stream')) {
+        res.status(415).json({ error: 'Upstream resource is not a PDF.' });
+        return;
+      }
+
+      const { ascii, utf8 } = makeSafePdfDownloadFilename(book.bookName, book.classNum, chapter.name);
+      const disp = mode === 'download' ? 'attachment' : 'inline';
+      res.status(upstream.status);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `${disp}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(utf8)}`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      const len = upstream.headers.get('content-length');
+      if (len && /^\d+$/.test(len)) {
+        res.setHeader('Content-Length', len);
+      }
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange && /^bytes \d+-\d+\/(\d+|\*)$/.test(contentRange)) {
+        res.setHeader('Content-Range', contentRange);
+      }
+      Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream).on('error', () => {
+        if (!res.headersSent) res.status(502).json({ error: 'Stream interrupted.' });
+        else res.end();
+      }).pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).json({ error: 'Failed to stream PDF.' });
+      else res.end();
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  // =========================================================================
+  // RaavanKingX Digital Books, PYQs & Sandboxed Chapter Reader (Protected)
+  // =========================================================================
+  const RKX_BOOKS_UPSTREAM_ORIGIN = 'https://pwxbooks.pages.dev';
+  const ALLOWED_RKX_BOOK_HOSTS = new Set(['pwxbooks.pages.dev', 'static.pw.live']);
+  const RKX_BOOK_SUBJECT_MAP: Record<string, string> = {
+    '67726dcaf5afe87e4e4bc903': 'Physics',
+    '67726ddef5afe87e4e4bc906': 'Chemistry',
+    '67726de3f5afe87e4e4bc909': 'Biology',
+    '682ac477c42a98eb879f940a': 'Maths',
+    '682ac489c42a98eb879f940b': 'Social Science',
+    '682ac49dc42a98eb879f940c': 'Science',
+    '691d64b5a61587addd7dc291': 'English',
+  };
+  const RKX_BOOK_FETCH_HEADERS = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Referer: 'https://pwxbooks.pages.dev/',
+    Accept: 'application/json,text/plain,*/*',
+  };
+
+  function isValidRkxHexId(value: string): boolean {
+    return /^[a-f0-9]{16,32}$/i.test(value);
+  }
+
+  function isAllowedRkxBookAssetUrl(raw: string, requireStaticHost = false): boolean {
+    if (!raw || typeof raw !== 'string') return false;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'https:') return false;
+      if (parsed.username || parsed.password) return false;
+      if (parsed.port && parsed.port !== '443') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (requireStaticHost ? host !== 'static.pw.live' : !ALLOWED_RKX_BOOK_HOSTS.has(host)) {
+        return false;
+      }
+      if (parsed.pathname.includes('..') || parsed.pathname.includes('\\')) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function getActiveBrandLabel(): string {
+    const raw = (storeState.siteSettings.brandName || 'RaavanKingX').trim();
+    return raw || 'RaavanKingX';
+  }
+
+  function scrubRkxBrand(input: unknown, brand = getActiveBrandLabel()): string {
+    if (typeof input !== 'string' || !input) return '';
+    return input
+      .replace(/https?:\/\/(?:www\.)?(?:pwxbooks\.pages\.dev|pwxstudy\.site|pw\.live|pwskills\.com)\S*/gi, '')
+      .replace(/\b(?:pwxstudy\.site|pwxbooks\.pages\.dev|pw\s*books?\s*app|pwx\s*books?|pw\s*books?|physics\s*wallah|physicswallah|pw\s*digital\s*book|pw\s*live)\b/gi, brand)
+      .replace(/\bpwx\b/gi, brand)
+      .replace(/\bPW\b/g, brand)
+      .replace(new RegExp(`(${brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?:\\s+\\1)+`, 'gi'), brand)
+      .replace(/\s*\|\s*$/, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function detectRasterImageMime(buf: Buffer): string | null {
+    if (!buf || buf.byteLength < 12) return null;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    // JPEG: FF D8 FF
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    // GIF: GIF87a / GIF89a
+    if (
+      buf[0] === 0x47 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x38 &&
+      (buf[4] === 0x37 || buf[4] === 0x39) &&
+      buf[5] === 0x61
+    ) {
+      return 'image/gif';
+    }
+    // WebP: RIFF....WEBP
+    if (
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    return null;
+  }
+
+  function extractSafeYoutubeEmbedUrl(raw: unknown): string {
+    if (typeof raw !== 'string' || !raw.trim()) return '';
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol !== 'https:') return '';
+      const host = u.hostname.toLowerCase();
+      let videoId = '';
+      if (host === 'youtu.be') {
+        videoId = u.pathname.replace(/^\/+/, '').split('/')[0] || '';
+      } else if (host === 'www.youtube.com' || host === 'youtube.com' || host === 'www.youtube-nocookie.com') {
+        if (u.pathname.startsWith('/embed/')) {
+          videoId = u.pathname.slice('/embed/'.length).split('/')[0] || '';
+        } else {
+          videoId = u.searchParams.get('v') || '';
+        }
+      }
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return '';
+      return `https://www.youtube-nocookie.com/embed/${videoId}?rel=0`;
+    } catch {
+      return '';
+    }
+  }
+
+  async function checkRkxExerciseAvailable(testId: string): Promise<boolean> {
+    if (!isValidRkxHexId(testId)) return false;
+    const cacheKey = `rkx_ex_avail_${testId}`;
+    const cached = getCachedPortal<boolean>(cacheKey);
+    if (typeof cached === 'boolean') return cached;
+    try {
+      const r = await fetch(`${RKX_BOOKS_UPSTREAM_ORIGIN}/data/exercises/${testId}.json`, {
+        method: 'HEAD',
+        redirect: 'error',
+        headers: RKX_BOOK_FETCH_HEADERS,
+        signal: AbortSignal.timeout(3500),
+      });
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      const ok = r.ok && ct.includes('application/json');
+      setCachedPortal(cacheKey, ok, ok ? 60 * 60_000 : 10 * 60_000);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function stripHtmlToPlainText(html: unknown, brand = getActiveBrandLabel()): string {
+    if (typeof html !== 'string' || !html) return '';
+    const text = html
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|li|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return scrubRkxBrand(text, brand);
+  }
+
+  function toRkxProxiedAssetUrl(rawUrl: unknown): string {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+    const trimmed = rawUrl.trim();
+    if (!isAllowedRkxBookAssetUrl(trimmed, true)) return '';
+    return `/api/rkx-books/asset?url=${encodeURIComponent(trimmed)}`;
+  }
+
+  function inferRkxSubject(subjectId: string, title: string): string {
+    if (subjectId && RKX_BOOK_SUBJECT_MAP[subjectId]) {
+      return RKX_BOOK_SUBJECT_MAP[subjectId];
+    }
+    const lower = (title || '').toLowerCase();
+    if (lower.includes('physic')) return 'Physics';
+    if (lower.includes('chem')) return 'Chemistry';
+    if (lower.includes('bio') || lower.includes('botany') || lower.includes('zoology')) return 'Biology';
+    if (lower.includes('math') || lower.includes('ganit')) return 'Maths';
+    if (lower.includes('english') || lower.includes('flight') || lower.includes('footprint')) return 'English';
+    if (lower.includes('history') || lower.includes('civics') || lower.includes('geograph') || lower.includes('econom') || lower.includes('politic') || lower.includes('india')) {
+      return 'Social Science';
+    }
+    if (lower.includes('science')) return 'Science';
+    return 'General';
+  }
+
+  function guessImageMimeFromPath(filePath: string): string | null {
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === '.png') return 'image/png';
+    if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+    if (ext === '.webp') return 'image/webp';
+    if (ext === '.gif') return 'image/gif';
+    if (ext === '.svg') return 'image/svg+xml';
+    return null;
+  }
+
+  async function fetchRkxBooksUpstreamJson<T>(url: string, cacheKey: string, ttlMs = 15 * 60_000): Promise<T> {
+    const cached = getCachedPortal<T>(cacheKey);
+    if (cached) return cached;
+    if (!isAllowedRkxBookAssetUrl(url, false)) {
+      throw new Error('Blocked non-allowlisted upstream host.');
+    }
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'error',
+      headers: RKX_BOOK_FETCH_HEADERS,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      throw new Error(`Upstream HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as T;
+    setCachedPortal(cacheKey, data, ttlMs);
+    return data;
+  }
+
+  app.get('/api/rkx-books/catalog', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (_req, res) => {
+    try {
+      const brand = getActiveBrandLabel();
+      const rawBooks = await fetchRkxBooksUpstreamJson<Array<Record<string, unknown>>>(
+        `${RKX_BOOKS_UPSTREAM_ORIGIN}/data/books.json`,
+        'rkx_books_raw_catalog',
+        30 * 60_000
+      );
+      if (!Array.isArray(rawBooks)) {
+        res.status(502).json({ error: 'Invalid catalog response.' });
+        return;
+      }
+
+      const classSet = new Set<string>();
+      const subjectSet = new Set<string>();
+      const examSet = new Set<string>();
+      let questionBankCount = 0;
+      let textbookCount = 0;
+
+      const books = rawBooks
+        .filter((b) => b && typeof b._id === 'string' && isValidRkxHexId(b._id) && b.status !== 'INACTIVE')
+        .map((b) => {
+          const id = String(b._id);
+          const rawTitle = String(b.title || 'Digital Book');
+          const title = scrubRkxBrand(rawTitle, brand);
+          const rawSubtitle = typeof b.subTitle === 'string' ? scrubRkxBrand(b.subTitle, brand) : '';
+          const rawAuthor = typeof b.author === 'string' ? scrubRkxBrand(b.author, brand) : brand;
+          const author = !rawAuthor || /^pw$/i.test(rawAuthor) ? brand : rawAuthor;
+          const bookType = b.bookType === 'QUESTION_BANK' ? 'QUESTION_BANK' : 'TEXTBOOK';
+          if (bookType === 'QUESTION_BANK') questionBankCount += 1;
+          else textbookCount += 1;
+
+          const subjectId = typeof b.subjectId === 'string' ? b.subjectId : '';
+          const subject = inferRkxSubject(subjectId, rawTitle);
+          subjectSet.add(subject);
+
+          const classes = Array.isArray(b.classes)
+            ? b.classes.map((c) => String(c).trim()).filter(Boolean)
+            : [];
+          classes.forEach((c) => classSet.add(c));
+
+          const exams = Array.isArray(b.exams)
+            ? b.exams.map((e) => scrubRkxBrand(String(e).trim(), brand)).filter(Boolean)
+            : [];
+          exams.forEach((e) => examSet.add(e));
+
+          const boards = Array.isArray(b.boards)
+            ? b.boards.map((bd) => scrubRkxBrand(String(bd).trim(), brand)).filter(Boolean)
+            : [];
+
+          const coverObj = b.coverImage && typeof b.coverImage === 'object' ? (b.coverImage as Record<string, unknown>) : null;
+          const rawCoverUrl = coverObj && typeof coverObj.fullUrl === 'string' ? coverObj.fullUrl : '';
+          const coverUrl = toRkxProxiedAssetUrl(rawCoverUrl);
+
+          const darkColors = b.darkModeColors && typeof b.darkModeColors === 'object' ? (b.darkModeColors as Record<string, unknown>) : null;
+          const lightColors = b.lightModeColors && typeof b.lightModeColors === 'object' ? (b.lightModeColors as Record<string, unknown>) : null;
+
+          const parsedChapters = Number.parseInt(String(b.noOfChapters || '0'), 10);
+
+          return {
+            id,
+            title,
+            subtitle: rawSubtitle,
+            author,
+            bookType,
+            subject,
+            classes,
+            displayClass: scrubRkxBrand(String(b.displayClass || ''), brand),
+            exams,
+            boards,
+            edition: scrubRkxBrand(String(b.edition || ''), brand),
+            chaptersCount: Number.isFinite(parsedChapters) && parsedChapters > 0 ? parsedChapters : 0,
+            coverUrl,
+            accentDark: typeof darkColors?.darkShade === 'string' ? darkColors.darkShade : '#0e7490',
+            accentLight: typeof lightColors?.lightShade === 'string' ? lightColors.lightShade : '#f0f9ff',
+            displayOrder: Number(b.displayOrder || 999),
+          };
+        })
+        .sort((a, b) => {
+          if (a.bookType !== b.bookType) return a.bookType === 'QUESTION_BANK' ? -1 : 1;
+          return a.displayOrder - b.displayOrder;
+        });
+
+      const classOrder = (c: string) => {
+        if (c === '12+') return 13;
+        const n = Number.parseInt(c, 10);
+        return Number.isFinite(n) ? n : 99;
+      };
+
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.json({
+        brandName: brand,
+        totalBooks: books.length,
+        questionBankCount,
+        textbookCount,
+        classes: Array.from(classSet).sort((a, b) => classOrder(a) - classOrder(b)),
+        subjects: Array.from(subjectSet).sort(),
+        exams: Array.from(examSet).sort(),
+        books,
+      });
+    } catch {
+      res.status(502).json({ error: 'Failed to load RaavanKingX Digital Books catalog.' });
+    }
+  });
+
+  app.get('/api/rkx-books/books/:bookId/chapters', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    try {
+      const bookId = String(req.params.bookId || '').trim();
+      if (!isValidRkxHexId(bookId)) {
+        res.status(400).json({ error: 'Invalid book ID.' });
+        return;
+      }
+      const brand = getActiveBrandLabel();
+      const rawChapters = await fetchRkxBooksUpstreamJson<Array<Record<string, unknown>>>(
+        `${RKX_BOOKS_UPSTREAM_ORIGIN}/data/chapters/${bookId}.json`,
+        `rkx_books_chapters_${bookId}`,
+        30 * 60_000
+      );
+      if (!Array.isArray(rawChapters)) {
+        res.status(404).json({ error: 'Book chapters not found.' });
+        return;
+      }
+
+      const chapters = rawChapters
+        .filter((ch) => ch && typeof ch._id === 'string' && isValidRkxHexId(ch._id))
+        .map((ch, idx) => {
+          const id = String(ch._id);
+          const title = scrubRkxBrand(String(ch.title || `Chapter ${idx + 1}`), brand);
+          const readingDetails = ch.readingDetails && typeof ch.readingDetails === 'object' ? (ch.readingDetails as Record<string, unknown>) : null;
+          const bookAssetUrl = readingDetails && typeof readingDetails.bookUrl === 'string' ? readingDetails.bookUrl.trim() : '';
+          const lowerAssetUrl = bookAssetUrl.toLowerCase().split('?')[0];
+          const isValidAsset = Boolean(bookAssetUrl && isAllowedRkxBookAssetUrl(bookAssetUrl, true));
+          const isPdf = isValidAsset && lowerAssetUrl.endsWith('.pdf');
+          const isZip = isValidAsset && lowerAssetUrl.endsWith('.zip');
+          const readerType: 'pdf' | 'html' | '' = isPdf ? 'pdf' : isZip ? 'html' : '';
+          const hasReader = Boolean(readerType);
+
+          const importanceList = Array.isArray(ch.importance) ? (ch.importance as Array<Record<string, unknown>>) : [];
+          let importanceSummary = '';
+          const graphs: Array<{
+            exam: string;
+            title: string;
+            data: Array<{ label: string; value: number }>;
+          }> = [];
+
+          for (const imp of importanceList) {
+            if (!importanceSummary && typeof imp.text === 'string') {
+              importanceSummary = stripHtmlToPlainText(imp.text, brand);
+            }
+            const examLabel = scrubRkxBrand(String(imp.exams || ''), brand);
+            const rawGraphs = Array.isArray(imp.graphs) ? (imp.graphs as Array<Record<string, unknown>>) : [];
+            for (const g of rawGraphs) {
+              const gData = Array.isArray(g.data) ? (g.data as Array<Record<string, unknown>>) : [];
+              const parsedPoints = gData
+                .map((pt) => ({
+                  label: scrubRkxBrand(String(pt.xAxis ?? pt.label ?? ''), brand),
+                  value: Number(pt.yAxis ?? pt.value ?? 0),
+                }))
+                .filter((pt) => pt.label && Number.isFinite(pt.value));
+              if (parsedPoints.length > 0) {
+                graphs.push({
+                  exam: examLabel || 'Exam',
+                  title: scrubRkxBrand(String(g.title || 'Year-wise PYQs'), brand),
+                  data: parsedPoints.slice(-12),
+                });
+              }
+            }
+          }
+
+          const seenTestIds = new Set<string>();
+          const exercises: Array<{
+            testId: string;
+            title: string;
+            category: 'pyq' | 'exemplar' | 'mcq' | 'solution' | 'practice';
+            questionCount: number;
+            available: boolean;
+          }> = [];
+
+          const pushExercise = (
+            rawTestId: unknown,
+            title: string,
+            category: 'pyq' | 'exemplar' | 'mcq' | 'solution' | 'practice',
+            countRaw: unknown
+          ) => {
+            const testId = typeof rawTestId === 'string' ? rawTestId.trim() : '';
+            if (!isValidRkxHexId(testId) || seenTestIds.has(testId)) return;
+            seenTestIds.add(testId);
+            const qCount = Number(countRaw || 0);
+            exercises.push({
+              testId,
+              title: scrubRkxBrand(title, brand),
+              category,
+              questionCount: Number.isFinite(qCount) && qCount > 0 ? qCount : 0,
+              available: true,
+            });
+          };
+
+          if (Array.isArray(ch.combinedTestsWithType)) {
+            for (const item of ch.combinedTestsWithType as Array<Record<string, unknown>>) {
+              const tLabel = String(item.type || 'Practice Test');
+              const lower = tLabel.toLowerCase();
+              const cat: 'pyq' | 'exemplar' | 'mcq' | 'solution' | 'practice' = lower.includes('pyq')
+                ? 'pyq'
+                : lower.includes('exempl')
+                ? 'exemplar'
+                : lower.includes('solution')
+                ? 'solution'
+                : lower.includes('mcq')
+                ? 'mcq'
+                : 'practice';
+              pushExercise(item.testId, tLabel, cat, item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.customPracticeSet)) {
+            for (const item of ch.customPracticeSet as Array<Record<string, unknown>>) {
+              pushExercise(item.testId, String(item.name || 'Rankers Quiz Set'), 'practice', item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.pyq)) {
+            for (const item of ch.pyq as Array<Record<string, unknown>>) {
+              const examTypes = Array.isArray(item.type) ? item.type.map(String).join(' / ') : '';
+              pushExercise(item.testId, examTypes ? `${examTypes} PYQs` : 'PYQ Practice', 'pyq', item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.exempler)) {
+            for (const item of ch.exempler as Array<Record<string, unknown>>) {
+              pushExercise(item.testId, 'Exemplar Problems', 'exemplar', item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.ncertLineByLineMcq)) {
+            for (const item of ch.ncertLineByLineMcq as Array<Record<string, unknown>>) {
+              pushExercise(item.testId, 'Line-by-Line MCQs', 'mcq', item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.ncertSolutions)) {
+            for (const item of ch.ncertSolutions as Array<Record<string, unknown>>) {
+              pushExercise(item.testId, 'Textbook Solutions', 'solution', item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.practiceSet)) {
+            for (const item of ch.practiceSet as Array<Record<string, unknown>>) {
+              pushExercise(item.testId, String(item.name || 'Practice Set'), 'practice', item.numberOfQuestions);
+            }
+          }
+          if (Array.isArray(ch.readSet)) {
+            for (const item of ch.readSet as Array<Record<string, unknown>>) {
+              pushExercise(item.testId, 'Solved Question Set', 'practice', item.numberOfQuestions);
+            }
+          }
+
+          return {
+            id,
+            chapterNumber: Number(ch.displayChapterNumber || ch.displayOrder || idx + 1),
+            title,
+            hasReader,
+            readerType,
+            readerUrl: isPdf
+              ? `/api/rkx-books/pdf/${encodeURIComponent(bookId)}/${encodeURIComponent(id)}?mode=inline`
+              : isZip
+              ? `/api/rkx-books/chapter-reader/${encodeURIComponent(bookId)}/${encodeURIComponent(id)}`
+              : '',
+            downloadPdfUrl: isPdf
+              ? `/api/rkx-books/pdf/${encodeURIComponent(bookId)}/${encodeURIComponent(id)}?mode=download`
+              : '',
+            totalPages: Number(ch.totalPageCount || 0),
+            importanceSummary,
+            graphs,
+            totalExerciseQuestions: exercises.reduce((sum, e) => sum + e.questionCount, 0),
+            exercises,
+            displayOrder: Number(ch.displayOrder || idx + 1),
+          };
+        })
+        .sort((a, b) => a.displayOrder - b.displayOrder);
+
+      // Probe real availability of unique exercises (up to 40 at a time, cached 60 min) so dead SPA-fallback buttons are excluded
+      const uniqueTestIds = Array.from(new Set(chapters.flatMap((c) => c.exercises.map((e) => e.testId))));
+      const availMap = new Map<string, boolean>();
+      const BATCH = 12;
+      for (let i = 0; i < Math.min(uniqueTestIds.length, 96); i += BATCH) {
+        const slice = uniqueTestIds.slice(i, i + BATCH);
+        const results = await Promise.all(slice.map((tid) => checkRkxExerciseAvailable(tid).then((ok) => [tid, ok] as const)));
+        for (const [tid, ok] of results) availMap.set(tid, ok);
+      }
+
+      let availableExerciseCount = 0;
+      const verifiedChapters = chapters.map((c) => {
+        const updatedExercises = c.exercises
+          .map((e) => ({
+            ...e,
+            available: availMap.has(e.testId) ? Boolean(availMap.get(e.testId)) : true,
+          }))
+          .filter((e) => e.available);
+        availableExerciseCount += updatedExercises.length;
+        return {
+          ...c,
+          exercises: updatedExercises,
+          totalExerciseQuestions: updatedExercises.reduce((sum, e) => sum + e.questionCount, 0),
+        };
+      });
+
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.json({
+        brandName: brand,
+        bookId,
+        totalChapters: verifiedChapters.length,
+        availableExerciseCount,
+        chapters: verifiedChapters,
+      });
+    } catch {
+      res.status(502).json({ error: 'Failed to load chapters for this book.' });
+    }
+  });
+
+  app.get('/api/rkx-books/exercises/:testId', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    try {
+      const testId = String(req.params.testId || '').trim();
+      if (!isValidRkxHexId(testId)) {
+        res.status(400).json({ error: 'Invalid exercise ID.' });
+        return;
+      }
+      const brand = getActiveBrandLabel();
+      const rawEx = await fetchRkxBooksUpstreamJson<Record<string, unknown>>(
+        `${RKX_BOOKS_UPSTREAM_ORIGIN}/data/exercises/${testId}.json`,
+        `rkx_books_exercise_${testId}`,
+        30 * 60_000
+      );
+      if (!rawEx || typeof rawEx !== 'object' || !Array.isArray(rawEx.sections)) {
+        res.status(404).json({ error: 'This real exercise set is not yet available from the archive.' });
+        return;
+      }
+
+      // Resolve optional comprehension passages
+      const compMap = new Map<string, { text: string; imageUrl: string }>();
+      const compData = rawEx.comprehensionData && typeof rawEx.comprehensionData === 'object'
+        ? (rawEx.comprehensionData as Record<string, unknown>)
+        : null;
+      const compList = Array.isArray(compData?.comprehensions) ? (compData.comprehensions as Array<Record<string, unknown>>) : [];
+      for (const cp of compList) {
+        const cid = String(cp._id || '');
+        if (!cid) continue;
+        const cpTexts = cp.texts && typeof cp.texts === 'object' ? (cp.texts as Record<string, unknown>) : null;
+        const cpImgs = cp.imageIds && typeof cp.imageIds === 'object' ? (cp.imageIds as Record<string, Record<string, unknown>>) : null;
+        const cpEn = cpImgs?.en || cpImgs?.hi || null;
+        const cpImgUrl = cpEn && typeof cpEn.baseUrl === 'string' && typeof cpEn.key === 'string'
+          ? toRkxProxiedAssetUrl(`${cpEn.baseUrl.replace(/\/+$/, '')}/${cpEn.key.replace(/^\/+/, '')}`)
+          : '';
+        compMap.set(cid, {
+          text: scrubRkxBrand(stripHtmlToPlainText(cpTexts?.en || cpTexts?.hi || '', brand), brand),
+          imageUrl: cpImgUrl,
+        });
+      }
+
+      const testMeta = rawEx?.test && typeof rawEx.test === 'object' ? (rawEx.test as Record<string, unknown>) : null;
+      const sections = Array.isArray(rawEx?.sections) ? (rawEx.sections as Array<Record<string, unknown>>) : [];
+      const questions: Array<Record<string, unknown>> = [];
+
+      for (const sec of sections) {
+        const secName = scrubRkxBrand(String(sec.name || ''), brand);
+        const secQs = Array.isArray(sec.questions) ? (sec.questions as Array<Record<string, unknown>>) : [];
+        for (const q of secQs) {
+          const qId = String(q._id || '');
+          const qType = String(q.type || 'Single');
+          const isMultiple = qType.toLowerCase() === 'multiple';
+          const imgIds = q.imageIds && typeof q.imageIds === 'object' ? (q.imageIds as Record<string, Record<string, unknown>>) : null;
+          const enImg = imgIds?.en || imgIds?.hi || null;
+          const rawQImgUrl =
+            enImg && typeof enImg.baseUrl === 'string' && typeof enImg.key === 'string'
+              ? `${enImg.baseUrl.replace(/\/+$/, '')}/${enImg.key.replace(/^\/+/, '')}`
+              : '';
+          const questionImageUrl = toRkxProxiedAssetUrl(rawQImgUrl);
+
+          const texts = q.texts && typeof q.texts === 'object' ? (q.texts as Record<string, unknown>) : null;
+          const questionText = scrubRkxBrand(stripHtmlToPlainText(texts?.en || texts?.hi || '', brand), brand);
+
+          const rawOptions = Array.isArray(q.options) ? (q.options as Array<Record<string, unknown>>) : [];
+          const options = rawOptions.map((opt, oi) => {
+            const optTexts = opt.texts && typeof opt.texts === 'object' ? (opt.texts as Record<string, unknown>) : null;
+            const label = scrubRkxBrand(stripHtmlToPlainText(optTexts?.en || optTexts?.hi || '', brand), brand) || String.fromCharCode(65 + oi);
+            const optImgs = opt.imageIds && typeof opt.imageIds === 'object' ? (opt.imageIds as Record<string, Record<string, unknown>>) : null;
+            const optEnImg = optImgs?.en || optImgs?.hi || null;
+            const rawOptUrl =
+              optEnImg && typeof optEnImg.baseUrl === 'string' && typeof optEnImg.key === 'string'
+                ? `${optEnImg.baseUrl.replace(/\/+$/, '')}/${optEnImg.key.replace(/^\/+/, '')}`
+                : '';
+            return {
+              id: String(opt._id || `opt-${oi}`),
+              text: label,
+              imageUrl: toRkxProxiedAssetUrl(rawOptUrl),
+            };
+          });
+
+          const correctOptionIds = Array.isArray(q.solutions) ? q.solutions.map((s) => String(s)) : [];
+          const topAnswerText =
+            typeof q.solutionText === 'string'
+              ? scrubRkxBrand(stripHtmlToPlainText(q.solutionText, brand), brand)
+              : typeof q.solutionText === 'number'
+              ? String(q.solutionText)
+              : '';
+          const isNumeric =
+            options.length === 0 && (qType.toLowerCase().includes('num') || qType.toLowerCase().includes('int') || qType.toLowerCase().includes('notebook') || Boolean(topAnswerText));
+
+          const solDescs = Array.isArray(q.solutionDescription) ? (q.solutionDescription as Array<Record<string, unknown>>) : [];
+          const solutionImageUrls: string[] = [];
+          const solutionTextParts: string[] = [];
+          let videoUrl = '';
+          for (const sd of solDescs) {
+            const sdImgs = sd.imageIds && typeof sd.imageIds === 'object' ? (sd.imageIds as Record<string, Record<string, unknown>>) : null;
+            const sdEn = sdImgs?.en || sdImgs?.hi || null;
+            if (sdEn && typeof sdEn.baseUrl === 'string' && typeof sdEn.key === 'string') {
+              const pUrl = toRkxProxiedAssetUrl(`${sdEn.baseUrl.replace(/\/+$/, '')}/${sdEn.key.replace(/^\/+/, '')}`);
+              if (pUrl && !solutionImageUrls.includes(pUrl)) solutionImageUrls.push(pUrl);
+            }
+            const sdTexts = sd.texts && typeof sd.texts === 'object' ? (sd.texts as Record<string, unknown>) : null;
+            if (sdTexts?.en || sdTexts?.hi) {
+              const cleaned = stripHtmlToPlainText(sdTexts?.en || sdTexts?.hi, brand);
+              if (cleaned) solutionTextParts.push(cleaned);
+            }
+            if (!videoUrl) {
+              const vids = sd.videos && typeof sd.videos === 'object' ? (sd.videos as Record<string, Record<string, unknown>>) : null;
+              const rawVidUrl = vids?.en?.videoUrl || vids?.hi?.videoUrl || (sd.videoDetails as Record<string, unknown> | undefined)?.embedCode;
+              videoUrl = extractSafeYoutubeEmbedUrl(rawVidUrl);
+            }
+          }
+
+          const topicObj = q.topicId && typeof q.topicId === 'object' ? (q.topicId as Record<string, unknown>) : null;
+          const pyqYears = Array.isArray(q.pyqYears) ? q.pyqYears.map((y) => String(y)).slice(0, 6) : [];
+          const compEntry = typeof q.comprehensionId === 'string' ? compMap.get(q.comprehensionId) : undefined;
+
+          questions.push({
+            id: qId || `q-${questions.length + 1}`,
+            number: Number(q.questionNumber || questions.length + 1),
+            section: secName,
+            type: qType,
+            isMultiple,
+            isNumeric,
+            positiveMarks: Number(q.positiveMarks ?? 4),
+            negativeMarks: Number(q.negativeMarks ?? 1),
+            difficulty: Number(q.difficultyLevel ?? 1),
+            topic: scrubRkxBrand(String(topicObj?.name || ''), brand),
+            pyqYears,
+            questionText,
+            questionImageUrl,
+            comprehensionText: compEntry?.text || '',
+            comprehensionImageUrl: compEntry?.imageUrl || '',
+            options,
+            correctOptionIds,
+            answerText: topAnswerText,
+            solutionText: solutionTextParts.join('\n\n'),
+            solutionImageUrl: solutionImageUrls[0] || '',
+            solutionImageUrls,
+            videoUrl,
+          });
+        }
+      }
+
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.json({
+        brandName: brand,
+        testId,
+        title: scrubRkxBrand(String(testMeta?.name || 'Practice Exercise'), brand),
+        totalQuestions: questions.length,
+        durationMinutes: Number(testMeta?.maxDuration || 0),
+        questions,
+      });
+    } catch {
+      res.status(404).json({ error: 'This real exercise set could not be loaded right now.' });
+    }
+  });
+
+  app.get('/api/rkx-books/asset', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!isAllowedRkxBookAssetUrl(rawUrl, true)) {
+      res.status(403).end();
+      return;
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    try {
+      const upstream = await fetch(rawUrl, {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': RKX_BOOK_FETCH_HEADERS['User-Agent'],
+          Referer: 'https://pwxbooks.pages.dev/',
+          Accept: 'image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5',
+        },
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(404).end();
+        return;
+      }
+      const len = upstream.headers.get('content-length');
+      if (len && /^\d+$/.test(len) && Number(len) > 8 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      const imgBuf = Buffer.from(await upstream.arrayBuffer());
+      if (imgBuf.byteLength === 0 || imgBuf.byteLength > 8 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      // Strictly validate binary magic bytes (upstream often sends application/octet-stream for valid PNG/JPG!)
+      const detectedMime = detectRasterImageMime(imgBuf);
+      if (!detectedMime) {
+        res.status(415).end();
+        return;
+      }
+      res.setHeader('Content-Type', detectedMime);
+      res.setHeader('Content-Length', String(imgBuf.byteLength));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+      res.setHeader('Content-Security-Policy', 'sandbox');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.end(imgBuf);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  app.get('/api/rkx-books/pdf/:bookId/:chapterId', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const bookId = String(req.params.bookId || '').trim();
+    const chapterId = String(req.params.chapterId || '').trim();
+    const mode = req.query.mode === 'download' ? 'download' : 'inline';
+    if (!isValidRkxHexId(bookId) || !isValidRkxHexId(chapterId)) {
+      res.status(400).json({ error: 'Invalid book or chapter ID.' });
+      return;
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30_000);
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    try {
+      const brand = getActiveBrandLabel();
+      const rawChapters = await fetchRkxBooksUpstreamJson<Array<Record<string, unknown>>>(
+        `${RKX_BOOKS_UPSTREAM_ORIGIN}/data/chapters/${bookId}.json`,
+        `rkx_books_chapters_${bookId}`,
+        30 * 60_000
+      );
+      const chapter = Array.isArray(rawChapters) ? rawChapters.find((c) => String(c._id || '') === chapterId) : undefined;
+      const readingDetails = chapter?.readingDetails && typeof chapter.readingDetails === 'object'
+        ? (chapter.readingDetails as Record<string, unknown>)
+        : null;
+      const pdfUrl = readingDetails && typeof readingDetails.bookUrl === 'string' ? readingDetails.bookUrl.trim() : '';
+      if (!chapter || !pdfUrl || !isAllowedRkxBookAssetUrl(pdfUrl, true) || !pdfUrl.toLowerCase().split('?')[0].endsWith('.pdf')) {
+        res.status(404).json({ error: 'PDF not available for this chapter.' });
+        return;
+      }
+
+      const reqHeaders: Record<string, string> = {
+        'User-Agent': RKX_BOOK_FETCH_HEADERS['User-Agent'],
+        Referer: 'https://pwxbooks.pages.dev/',
+        Accept: 'application/pdf,*/*;q=0.8',
+      };
+      const rangeHdr = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      if (mode === 'inline' && /^bytes=\d*-\d*$/.test(rangeHdr)) {
+        reqHeaders.Range = rangeHdr;
+      }
+
+      const upstream = await fetch(pdfUrl, {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+        headers: reqHeaders,
+      });
+      if ((upstream.status !== 200 && upstream.status !== 206) || !upstream.body) {
+        res.status(upstream.status === 404 ? 404 : 502).json({ error: 'Upstream PDF could not be retrieved.' });
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('pdf') && !ct.includes('octet-stream')) {
+        res.status(415).json({ error: 'Upstream resource is not a PDF.' });
+        return;
+      }
+      const safeTitle = scrubRkxBrand(String(chapter.title || 'Chapter'), brand)
+        .replace(/[\r\n\t/\\:*?"<>|]+/g, '_')
+        .replace(/\s+/g, '_')
+        .slice(0, 80);
+      const safeBrand = brand.replace(/[^a-zA-Z0-9_-]/g, '') || 'RaavanKingX';
+      const filename = `${safeBrand}_${safeTitle || 'Chapter'}.pdf`;
+      const disp = mode === 'download' ? 'attachment' : 'inline';
+
+      res.status(upstream.status);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+      res.setHeader('Content-Disposition', `${disp}; filename="${filename}"`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      const len = upstream.headers.get('content-length');
+      if (len && /^\d+$/.test(len)) {
+        res.setHeader('Content-Length', len);
+      }
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange && /^bytes \d+-\d+\/(\d+|\*)$/.test(contentRange)) {
+        res.setHeader('Content-Range', contentRange);
+      }
+      Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream)
+        .on('error', () => {
+          if (!res.headersSent) res.status(502).end();
+          else res.end();
+        })
+        .pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).json({ error: 'Failed to stream PDF.' });
+      else res.end();
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  app.get('/api/rkx-books/chapter-reader/:bookId/:chapterId', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const bookId = String(req.params.bookId || '').trim();
+    const chapterId = String(req.params.chapterId || '').trim();
+    if (!isValidRkxHexId(bookId) || !isValidRkxHexId(chapterId)) {
+      res.status(400).send('Invalid book or chapter ID.');
+      return;
+    }
+    try {
+      const brand = getActiveBrandLabel();
+      const cacheKey = `rkx_reader_html_${bookId}_${chapterId}`;
+      const cachedHtml = getCachedPortal<string>(cacheKey);
+      if (cachedHtml) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline';");
+        res.setHeader('Cache-Control', 'private, max-age=1800');
+        res.send(cachedHtml);
+        return;
+      }
+
+      const rawChapters = await fetchRkxBooksUpstreamJson<Array<Record<string, unknown>>>(
+        `${RKX_BOOKS_UPSTREAM_ORIGIN}/data/chapters/${bookId}.json`,
+        `rkx_books_chapters_${bookId}`,
+        30 * 60_000
+      );
+      const chapter = Array.isArray(rawChapters) ? rawChapters.find((c) => String(c._id || '') === chapterId) : undefined;
+      const readingDetails = chapter?.readingDetails && typeof chapter.readingDetails === 'object'
+        ? (chapter.readingDetails as Record<string, unknown>)
+        : null;
+      const zipUrl = readingDetails && typeof readingDetails.bookUrl === 'string' ? readingDetails.bookUrl.trim() : '';
+      if (!chapter || !zipUrl || !isAllowedRkxBookAssetUrl(zipUrl, true)) {
+        res.status(404).send('Interactive chapter reader is not available for this chapter.');
+        return;
+      }
+
+      const upstream = await fetch(zipUrl, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { 'User-Agent': RKX_BOOK_FETCH_HEADERS['User-Agent'] },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!upstream.ok) {
+        res.status(502).send('Could not download chapter package.');
+        return;
+      }
+      const lenHeader = upstream.headers.get('content-length');
+      if (lenHeader && Number(lenHeader) > 20 * 1024 * 1024) {
+        res.status(413).send('Chapter package exceeds safe size limit.');
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength > 20 * 1024 * 1024) {
+        res.status(413).send('Chapter package exceeds safe size limit.');
+        return;
+      }
+
+      const zip = await JSZip.loadAsync(buf);
+      const fileNames = Object.keys(zip.files).filter((k) => !zip.files[k].dir);
+      const fileLookupLower = new Map<string, string>();
+      for (const f of fileNames) fileLookupLower.set(f.toLowerCase(), f);
+
+      const rawEntry = typeof chapter.entryFilePath === 'string' ? chapter.entryFilePath.replace(/^\/+/, '') : '';
+      let entryName = fileNames.find((f) => f === rawEntry) || fileLookupLower.get(rawEntry.toLowerCase());
+      if (!entryName) {
+        entryName = fileNames.find((f) => /\.(xhtml|html|htm)$/i.test(f) && !f.toLowerCase().includes('nav') && !f.toLowerCase().includes('toc'));
+      }
+      if (!entryName) {
+        res.status(404).send('Chapter content file not found.');
+        return;
+      }
+
+      const entryDir = path.posix.dirname(entryName);
+      let rawHtml = await zip.files[entryName].async('string');
+      if (rawHtml.length > 6 * 1024 * 1024) {
+        res.status(413).send('Chapter document exceeds safe size limit.');
+        return;
+      }
+
+      // Extract & inline relative stylesheets safely (no @import / javascript: / external url())
+      const cssMatches = Array.from(rawHtml.matchAll(/<link[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi));
+      let collectedCss = '';
+      for (const m of cssMatches) {
+        const href = m[1];
+        if (!href || /^https?:|^data:/i.test(href)) continue;
+        try {
+          const resolved = path.posix.normalize(path.posix.join(entryDir === '.' ? '' : entryDir, decodeURIComponent(href.split('#')[0].split('?')[0])));
+          const matchedCssName = zip.files[resolved] ? resolved : fileLookupLower.get(resolved.toLowerCase());
+          const cssFile = matchedCssName ? zip.files[matchedCssName] : undefined;
+          if (cssFile && !cssFile.dir) {
+            const cssText = await cssFile.async('string');
+            if (cssText.length < 300_000) {
+              collectedCss += '\n' + cssText.replace(/@import[^;]+;/gi, '').replace(/url\([^)]*\)/gi, 'none');
+            }
+          }
+        } catch {
+          // skip malformed stylesheet path
+        }
+      }
+
+      // Sanitize dangerous tags and attributes strictly before inline image resolution
+      const bodyMatch = rawHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      let bodyHtml = bodyMatch ? bodyMatch[1] : rawHtml;
+      bodyHtml = bodyHtml
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
+        .replace(/<object[\s\S]*?<\/object>/gi, '')
+        .replace(/<embed[^>]*>/gi, '')
+        .replace(/<form[\s\S]*?<\/form>/gi, '')
+        .replace(/<input[^>]*>/gi, '')
+        .replace(/<button[\s\S]*?<\/button>/gi, '')
+        .replace(/<meta[^>]*>/gi, '')
+        .replace(/<link[^>]*>/gi, '')
+        .replace(/<base[^>]*>/gi, '')
+        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+        .replace(/(href|src|xlink:href)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, '$1="#"');
+
+      // Resolve relative images into data URIs with case-insensitive fallback (capped to 24 MB cumulative)
+      const imgSrcs = Array.from(new Set(Array.from(bodyHtml.matchAll(/<img[^>]*\ssrc=["']([^"']+)["']/gi)).map((m) => m[1])));
+      let totalInlinedBytes = 0;
+      const replacements = new Map<string, string>();
+      for (const src of imgSrcs) {
+        if (!src || /^data:/i.test(src)) continue;
+        if (/^https?:/i.test(src)) {
+          replacements.set(src, '');
+          continue;
+        }
+        try {
+          const cleanSrc = decodeURIComponent(src.split('#')[0].split('?')[0]).replace(/^\/+/, '');
+          const resolved = path.posix.normalize(path.posix.join(entryDir === '.' ? '' : entryDir, cleanSrc));
+          if (resolved.startsWith('..')) continue;
+          const exactName = zip.files[resolved]
+            ? resolved
+            : fileLookupLower.get(resolved.toLowerCase()) ||
+              fileNames.find((f) => f.toLowerCase().endsWith('/' + path.posix.basename(cleanSrc).toLowerCase()));
+          if (!exactName) continue;
+          const zf = zip.files[exactName];
+          if (!zf || zf.dir) continue;
+          const imgBuf = await zf.async('nodebuffer');
+          if (imgBuf.byteLength > 3 * 1024 * 1024 || totalInlinedBytes + imgBuf.byteLength > 24 * 1024 * 1024) {
+            continue;
+          }
+          const mime = detectRasterImageMime(imgBuf) || guessImageMimeFromPath(exactName);
+          if (!mime || mime === 'image/svg+xml') continue;
+          totalInlinedBytes += imgBuf.byteLength;
+          replacements.set(src, `data:${mime};base64,${imgBuf.toString('base64')}`);
+        } catch {
+          // ignore malformed asset reference
+        }
+      }
+      bodyHtml = bodyHtml.replace(/(<img[^>]*\ssrc=["'])([^"']+)(["'])/gi, (_full, pre, srcVal, post) => {
+        if (replacements.has(srcVal)) {
+          return `${pre}${replacements.get(srcVal)}${post}`;
+        }
+        if (/^https?:/i.test(srcVal)) return `${pre}${post}`;
+        return `${pre}${srcVal}${post}`;
+      });
+
+      // Scrub third-party brand mentions strictly inside text nodes (>text<)
+      bodyHtml = bodyHtml.replace(/>([^<]+)</g, (_full, textNode: string) => {
+        return `>${scrubRkxBrand(textNode, brand)}<`;
+      });
+
+      const safeTitle = scrubRkxBrand(String(chapter.title || 'Chapter Reader'), brand)
+        .replace(/[<>"'&]/g, '');
+
+      const finalDoc = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${safeTitle} — ${brand.replace(/[<>"'&]/g, '')}</title>
+<style>
+${collectedCss}
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.72;
+  color: #0f172a;
+  background: #ffffff;
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 20px 18px 64px;
+  overflow-wrap: break-word;
+}
+img { max-width: 100%; height: auto; border-radius: 8px; margin: 12px auto; display: block; }
+table { width: 100%; border-collapse: collapse; margin: 14px 0; overflow-x: auto; display: block; }
+th, td { border: 1px solid #cbd5e1; padding: 8px 10px; font-size: 14px; }
+h1, h2, h3 { color: #0c4a6e; line-height: 1.3; margin-top: 1.3em; }
+.rkx-reader-banner {
+  border-bottom: 2px solid #0891b2;
+  padding-bottom: 12px;
+  margin-bottom: 22px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #0e7490;
+}
+</style>
+</head>
+<body>
+<div class="rkx-reader-banner">
+  <span>${brand.replace(/[<>"'&]/g, '')} Digital Reader</span>
+  <span>${safeTitle}</span>
+</div>
+${bodyHtml}
+</body>
+</html>`;
+
+      setCachedPortal(cacheKey, finalDoc, 30 * 60_000);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline';");
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      res.send(finalDoc);
+    } catch {
+      res.status(502).send('Failed to open digital chapter reader.');
+    }
+  });
 
   // Minimal Public Health Check (no infrastructure or capability disclosure)
   app.get('/api/health', (_req, res) => {
@@ -2431,8 +5929,65 @@ export async function createApp() {
       },
       deviceStatus: activationStatus,
       liveBroadcast: storeState.liveBroadcast,
+      securityShield: getPublicSecurityShieldSummary(),
+      categorySettings: storeState.categorySettings || defaultCategorySettings(),
       customBooksCount: Object.values(storeState.customBooks).filter((b) => b.enabled).length,
     });
+  });
+
+  // Cloudflare Turnstile Server-Side Verification Endpoint
+  app.post('/api/public/turnstile-verify', publicApiLimiter, async (req, res) => {
+    const ip = getClientIp(req);
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const secret = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+
+    if (!secret || !storeState.securityShield.turnstileEnabled) {
+      const shieldToken = signPayload({ kind: 'turnstile', ip, exp: Date.now() + 30 * 60_000 });
+      res.json({ ok: true, shieldToken, mode: 'bypassed' });
+      return;
+    }
+
+    if (!token || token.length > 4096) {
+      shieldStats.totalTurnstileFailed += 1;
+      recordShieldEvent(ip, 'TURNSTILE', 'Missing Turnstile challenge token', req.path, 1, storeState.securityShield.autoBanMinutes);
+      res.status(400).json({ error: 'Verification token is missing.', code: 'TURNSTILE_MISSING' });
+      return;
+    }
+
+    try {
+      const form = new URLSearchParams();
+      form.set('secret', secret);
+      form.set('response', token);
+      if (ip && ip !== 'unknown' && !isLocalLoopbackIp(ip)) {
+        form.set('remoteip', ip);
+      }
+      const cfRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString(),
+        signal: AbortSignal.timeout(7000),
+      });
+      const data = (await cfRes.json()) as { success?: boolean; 'error-codes'?: string[] };
+      if (!cfRes.ok || !data?.success) {
+        shieldStats.totalTurnstileFailed += 1;
+        recordShieldEvent(
+          ip,
+          'TURNSTILE',
+          `Turnstile rejected: ${(data?.['error-codes'] || ['invalid']).join(',')}`,
+          req.path,
+          2,
+          storeState.securityShield.autoBanMinutes
+        );
+        res.status(403).json({ error: 'Human verification failed. Please retry.', code: 'TURNSTILE_FAILED' });
+        return;
+      }
+
+      shieldStats.totalTurnstilePassed += 1;
+      const shieldToken = signPayload({ kind: 'turnstile', ip, exp: Date.now() + 60 * 60_000 });
+      res.json({ ok: true, shieldToken, expiresInSeconds: 3600 });
+    } catch {
+      res.status(502).json({ error: 'Verification service temporarily unreachable. Please retry.' });
+    }
   });
 
   // Check device key status (lightweight endpoint for live unlock polling)
@@ -2538,7 +6093,7 @@ export async function createApp() {
     const integration = getAroLinksIntegrationStatus();
     if (!integration.arolinksApiConfigured) {
       res.status(424).json({
-        error: 'AroLinks service is not configured on the server.',
+        error: 'Key generator is temporarily syncing after a server restart. Please retry in a few seconds, or enter an active key / share your Device ID with Admin.',
         code: 'AROLINKS_API_NOT_CONFIGURED',
         integration: { arolinksApiConfigured: false },
       });
@@ -3103,9 +6658,13 @@ export async function createApp() {
   const GK_COMPILATION_ORIGIN = 'https://lingering-poetry-7369.gkcompilation.workers.dev';
   const SPIDY_ORIGIN = 'https://test.spidyuniverse.in';
   const ANKIT_ORIGIN = 'https://ankitprep.silentpreparationhub.workers.dev';
+  const BOE_ORIGIN = 'https://www.bookofexams.in';
+  const TB_ORIGIN = 'https://testbook.com';
   const GK_BOOK_PREFIX = 'gkcomp-';
   const SPIDY_BOOK_PREFIX = 'spidy-';
   const ANKIT_BOOK_PREFIX = 'ankit-';
+  const BOE_BOOK_PREFIX = 'boe-';
+  const TB_BOOK_PREFIX = 'tb-';
   const CUSTOM_BOOK_PREFIX = 'custom-';
   const portalCache = new Map<string, { expiresAt: number; data: unknown }>();
 
@@ -3587,20 +7146,25 @@ export async function createApp() {
     let out = raw
       .replace(/[\x00-\x09\x0b-\x1f\x7f]/g, ' ')
       .replace(/€®®O®\s*P®O/gi, 'Error Pro')
-      .replace(/\b(?:ankit\s*prep(?:\s*hub)?|ankitprep|silent\s*prep(?:aration)?(?:\s*hub)?|silentprep)\b/gi, '')
+      .replace(/\b(?:silent\s*prep(?:aration)?(?:\s*hub)?|silentprep|book\s*of\s*exams|bookofexams(?:\.in)?|mockers(?:\.in)?|testbook(?:\.com)?)\b/gi, '')
       .replace(/@ankit[a-z0-9_.-]*/gi, '')
       .replace(/\b(?:prepared|compiled|created|uploaded|made|curated|shared)?\s*(?:by|from)\s*@?ankit\b[^\n]*/gi, '')
       .replace(/\b123422\b\s*(?:Join\s*https?(?:t\.?me\S*)?[^\n]*)?/gi, '')
       .replace(/\bJoin\s+(?:https?:\/\/)?t\.?me\/?\S*[^\n]*/gi, '')
       .replace(/\bJoin\s+https?(?:\s|$)/gi, '')
-      .replace(/(?:https?:\/\/)?(?:t\.me|telegram\.me)\/[a-zA-Z0-9_+/=-]+/gi, '')
-      .replace(/\bSPH\b\s*[-·:|]?\s*/g, '');
+      .replace(/(?:https?:\/\/)?(?:t\.me|telegram\.me)\/[a-zA-Z0-9_+/=-]+/gi, '');
 
     if (aggressiveTitleMode) {
       out = out
+        .replace(/\b(?:ankit\s*prep(?:\s*hub)?|ankitprep|pareeksha\s*kendra|pareeksha)\b/gi, '')
+        .replace(/\bSPH\b\s*[-·:|]?\s*/gi, '')
         .replace(/[-–|·:]\s*ankit\s*$/i, '')
         .replace(/\(\s*(?:by\s*)?ankit\s*\)/gi, '')
         .replace(/\bMOCK\s*TEST\s*FREE\b/gi, 'Mock Test');
+    } else {
+      out = out
+        .replace(/\b(?:pareeksha\s*kendra|pareeksha|ankit\s*prep(?:\s*hub)?|ankitprep|SPH)\b/gi, 'RaavanKingX')
+        .replace(/RaavanKingX(?:\s+RaavanKingX)+/gi, 'RaavanKingX');
     }
 
     return out
@@ -4207,6 +7771,555 @@ export async function createApp() {
     return result;
   }
 
+  // -------------------------------------------------------------------------
+  // 4) BookOfExams (https://www.bookofexams.in/tests/) Full Mock Integration
+  // -------------------------------------------------------------------------
+
+  interface BoeTestMeta {
+    id: string;
+    title: string;
+    category: string;
+    durationMinutes: number;
+    maxMarks: number;
+    urlPath: string;
+    bookId: string;
+    bookTitle: string;
+  }
+
+  interface BoeParsedChapter extends PortalChapterCacheData {
+    durationMinutes: number;
+    marksPerQuestion: number;
+    negativeMark: number;
+  }
+
+  const BOE_EXAM_TITLES: Record<string, { title: string; category: string }> = {
+    'ssc-cgl': { title: 'SSC CGL Mock Test Series', category: 'SSC' },
+    'ssc-chsl': { title: 'SSC CHSL Mock Test Series', category: 'SSC' },
+    'ssc-mts': { title: 'SSC MTS Mock Test Series', category: 'SSC' },
+    'ssc-gd': { title: 'SSC GD Constable Mock Series', category: 'SSC' },
+    'ssc-cpo': { title: 'SSC CPO SI Mock Test Series', category: 'SSC' },
+    'ssc-je': { title: 'SSC JE Technical & CBT Series', category: 'SSC' },
+    'ibps-po': { title: 'IBPS PO Full & Sectional Mocks', category: 'Banking' },
+    'ibps-clerk': { title: 'IBPS Clerk Full & Sectional Mocks', category: 'Banking' },
+    'ibps-rrb-po': { title: 'IBPS RRB Officer Scale-I Mocks', category: 'Banking' },
+    'ibps-rrb-clerk': { title: 'IBPS RRB Office Assistant Mocks', category: 'Banking' },
+    'sbi-po': { title: 'SBI PO Prelims & Mains Mocks', category: 'Banking' },
+    'sbi-clerk': { title: 'SBI Clerk Junior Associate Mocks', category: 'Banking' },
+    'rrb-ntpc': { title: 'RRB NTPC CBT-1 & CBT-2 Mocks', category: 'Railway' },
+    'rrb-group-d': { title: 'RRB Group D Level-1 Mocks', category: 'Railway' },
+    'rrb-alp': { title: 'RRB ALP CBT Mock Test Series', category: 'Railway' },
+    'rrb-je': { title: 'RRB JE CBT Mock Test Series', category: 'Railway' },
+    'rrb-technician': { title: 'RRB Technician Grade-3 Mocks', category: 'Railway' },
+    'banking-other': { title: 'RBI, NABARD, LIC & Insurance Mocks', category: 'Banking' },
+    'current-affairs-weekly': { title: 'Weekly Current Affairs Mock Quizzes', category: 'Current Affairs' },
+  };
+
+  function resolveBoeBookMeta(rawExamSlug: string, rawCategory: string): { bookId: string; bookTitle: string; category: string } {
+    const slug = rawExamSlug.trim().toLowerCase();
+    if (BOE_EXAM_TITLES[slug]) {
+      const m = BOE_EXAM_TITLES[slug];
+      return { bookId: `${BOE_BOOK_PREFIX}${slug}`, bookTitle: `RaavanKingX · ${m.title}`, category: m.category };
+    }
+    if (['lic-aao', 'nabard-grade-a', 'rbi-assistant', 'uiic-ao', 'banking', 'general'].includes(slug) || rawCategory.toLowerCase().includes('banking')) {
+      const m = BOE_EXAM_TITLES['banking-other'];
+      return { bookId: `${BOE_BOOK_PREFIX}banking-other`, bookTitle: `RaavanKingX · ${m.title}`, category: m.category };
+    }
+    if (slug === 'ssc') {
+      const m = BOE_EXAM_TITLES['ssc-cgl'];
+      return { bookId: `${BOE_BOOK_PREFIX}ssc-cgl`, bookTitle: `RaavanKingX · ${m.title}`, category: m.category };
+    }
+    if (slug.includes('logical')) {
+      return { bookId: `${BOE_BOOK_PREFIX}reasoning-special`, bookTitle: 'RaavanKingX · Logical Reasoning Special Mocks', category: 'Reasoning' };
+    }
+    const cleanCat = rawCategory.trim() || 'Competitive Exams';
+    return {
+      bookId: `${BOE_BOOK_PREFIX}${makeSafeSlug(slug || cleanCat)}`,
+      bookTitle: `RaavanKingX · ${cleanCat} Mock Series`,
+      category: cleanCat,
+    };
+  }
+
+  async function fetchBoeIndex(): Promise<BoeTestMeta[]> {
+    const cached = getCachedPortal<BoeTestMeta[]>('boe_tests_index');
+    if (cached) return cached;
+
+    const [testsRes, caRes] = await Promise.allSettled([
+      fetch(`${BOE_ORIGIN}/tests/search-index.json`, {
+        headers: { Accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(14000),
+      }).then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return (await r.json()) as { tests?: unknown[][] };
+      }),
+      fetch(`${BOE_ORIGIN}/current-affairs-quiz/`, {
+        headers: { Accept: 'text/html' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10000),
+      }).then(async (r) => (r.ok ? await r.text() : '')),
+    ]);
+
+    const normalized: BoeTestMeta[] = [];
+    const seenIds = new Set<string>();
+
+    if (testsRes.status === 'fulfilled' && Array.isArray(testsRes.value?.tests)) {
+      for (const row of testsRes.value.tests) {
+        if (!Array.isArray(row) || row.length < 2) continue;
+        const slug = String(row[0] || '').trim();
+        const title = scrubCompetitorBranding(String(row[1] || slug).trim(), true);
+        if (!slug || !title || seenIds.has(slug)) continue;
+        seenIds.add(slug);
+
+        const rawCat = String(row[2] || '').trim();
+        const durationMinutes = Math.max(5, Number(row[5]) || 30);
+        const maxMarks = Math.max(10, Number(row[6]) || 100);
+        const rawExamSlug = String(row[8] || '').trim();
+        const { bookId, bookTitle, category } = resolveBoeBookMeta(rawExamSlug, rawCat);
+
+        normalized.push({
+          id: slug,
+          title,
+          category,
+          durationMinutes,
+          maxMarks,
+          urlPath: `/tests/${encodeURIComponent(slug)}/`,
+          bookId,
+          bookTitle,
+        });
+      }
+    }
+
+    if (caRes.status === 'fulfilled' && caRes.value) {
+      const caHtml = caRes.value;
+      const linkMatches = [...caHtml.matchAll(/href=["'](\/current-affairs-quiz\/([a-z0-9-]+)\/)["'][^>]*>([^<]{4,140})</gi)];
+      for (const m of linkMatches) {
+        const urlPath = m[1];
+        const slug = m[2];
+        if (!slug || slug === 'archive' || seenIds.has(slug)) continue;
+        seenIds.add(slug);
+        const prettyTitle = scrubCompetitorBranding(
+          decodeHtmlEntities(m[3]).trim() || slug.replace(/-/g, ' '),
+          true
+        );
+        const { bookId, bookTitle, category } = resolveBoeBookMeta('current-affairs-weekly', 'Current Affairs');
+        normalized.push({
+          id: slug,
+          title: prettyTitle,
+          category,
+          durationMinutes: 15,
+          maxMarks: 30,
+          urlPath,
+          bookId,
+          bookTitle,
+        });
+      }
+    }
+
+    if (normalized.length > 0) {
+      setCachedPortal('boe_tests_index', normalized, 15 * 60_000);
+    }
+    return normalized;
+  }
+
+  function resolveBoeMediaUrl(rawPath: unknown): string | undefined {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return undefined;
+    const trimmed = rawPath.trim();
+    if (/^https:\/\/[^\s"'<>]+$/i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      return `${BOE_ORIGIN}${trimmed}`;
+    }
+    return undefined;
+  }
+
+  async function fetchBoeTestChapter(testMeta: BoeTestMeta): Promise<BoeParsedChapter> {
+    const safeSlug = testMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+    const cacheKey = `boe_test_${safeSlug}`;
+    const cached = getCachedPortal<BoeParsedChapter>(cacheKey);
+    if (cached) return cached;
+
+    const res = await fetch(`${BOE_ORIGIN}${testMeta.urlPath}`, {
+      headers: { Accept: 'text/html' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(16000),
+    });
+    if (!res.ok) {
+      throw new Error(`Mock test upstream error (HTTP ${res.status})`);
+    }
+    const html = await res.text();
+    const tdIdx = html.indexOf('const testData = ');
+    const braceIdx = tdIdx >= 0 ? html.indexOf('{', tdIdx) : -1;
+    const literal = braceIdx >= 0 ? extractBalancedLiteral(html, braceIdx) : null;
+    const testData = literal
+      ? parseJsJsonLiteral<{
+          duration?: number;
+          sections?: Array<{ name?: string; count?: number }>;
+          marks?: Array<[number, number]>;
+          questions?: Array<Record<string, unknown>>;
+        }>(literal)
+      : null;
+
+    if (!testData || !Array.isArray(testData.questions) || testData.questions.length === 0) {
+      throw new Error('Could not load mock test questions from upstream source.');
+    }
+
+    const vaultMatch = /const\s+encryptedVault\s*=\s*"([^"]+)"/.exec(html);
+    let solutions: Array<{ ans?: number; explanation?: string }> = [];
+    if (vaultMatch?.[1]) {
+      try {
+        const decodedJson = Buffer.from(vaultMatch[1], 'base64').toString('utf8');
+        const parsedVault = JSON.parse(decodedJson);
+        if (Array.isArray(parsedVault)) {
+          solutions = parsedVault;
+        }
+      } catch {
+        solutions = [];
+      }
+    }
+
+    // Map question index -> section name when sections metadata is present
+    const sectionRanges: Array<{ start: number; end: number; name: string }> = [];
+    if (Array.isArray(testData.sections)) {
+      let cursor = 0;
+      for (const sec of testData.sections) {
+        const count = Number(sec?.count) || 0;
+        const secName = typeof sec?.name === 'string' ? sec.name.trim() : '';
+        if (count > 0 && secName) {
+          sectionRanges.push({ start: cursor, end: cursor + count, name: secName });
+        }
+        cursor += count;
+      }
+    }
+
+    const passageTextCache = new Map<string, string>();
+    const passageImgCache = new Map<string, string>();
+    const publicQuestions: PortalPublicQuestion[] = [];
+    const answerKey: Record<string, PortalAnswerEntry> = {};
+
+    testData.questions.forEach((rawQ, idx) => {
+      if (!rawQ || typeof rawQ !== 'object') return;
+      const combinedId = `${safeSlug}__q_${idx + 1}`.slice(0, 100);
+      const passageId = typeof rawQ.passageId === 'string' ? rawQ.passageId.trim() : '';
+      const rawPassageText = cleanUpstreamHtml(rawQ.passageText);
+      const rawPassageImg = resolveBoeMediaUrl(rawQ.passageImage);
+
+      if (passageId && rawPassageText) {
+        passageTextCache.set(passageId, rawPassageText);
+      }
+      if (passageId && rawPassageImg) {
+        passageImgCache.set(passageId, rawPassageImg);
+      }
+
+      const sharedPassage = passageId ? passageTextCache.get(passageId) || '' : rawPassageText;
+      const secName = sectionRanges.find((sr) => idx >= sr.start && idx < sr.end)?.name || '';
+      const qBody = cleanUpstreamHtml(rawQ.q);
+      const prefixTag = secName ? `[${secName}] ` : '';
+      const fullText = scrubCompetitorBranding(
+        `${prefixTag}${sharedPassage ? `${sharedPassage}\n\n` : ''}${qBody}`
+      );
+
+      const rawOpts = Array.isArray(rawQ.options) ? rawQ.options : [];
+      const opts = rawOpts
+        .slice(0, 5)
+        .map((o, oi) => scrubCompetitorBranding(cleanUpstreamHtml(o)) || `Option ${String.fromCharCode(65 + oi)}`);
+      while (opts.length < 4) opts.push(`Option ${String.fromCharCode(65 + opts.length)}`);
+
+      const img = resolveBoeMediaUrl(rawQ.image) || (passageId ? passageImgCache.get(passageId) : rawPassageImg);
+
+      publicQuestions.push({
+        id: combinedId,
+        chapterId: testMeta.id,
+        question: { en: fullText || `Question ${idx + 1}`, hi: fullText || `Question ${idx + 1}` },
+        options: { en: opts, hi: opts },
+        ...(img ? { img } : {}),
+      });
+
+      const sol = solutions[idx];
+      const rawAns = Number(sol?.ans ?? rawQ.ans ?? -1);
+      const cleanExp = scrubCompetitorBranding(cleanUpstreamHtml(sol?.explanation ?? rawQ.explanation ?? ''));
+      if (Number.isInteger(rawAns) && rawAns >= 0 && rawAns < opts.length) {
+        answerKey[combinedId] = {
+          answer: rawAns,
+          explanation: { en: cleanExp, hi: cleanExp },
+        };
+      } else {
+        answerKey[combinedId] = {
+          answer: -1,
+          ungraded: true,
+          explanation: { en: cleanExp, hi: cleanExp },
+        };
+      }
+    });
+
+    const firstMark = Array.isArray(testData.marks) && Array.isArray(testData.marks[0]) ? testData.marks[0] : [1, 0.25];
+    const result: BoeParsedChapter = {
+      publicQuestions,
+      answerKey,
+      durationMinutes: Math.max(5, Number(testData.duration) || testMeta.durationMinutes || 30),
+      marksPerQuestion: Number(firstMark[0]) > 0 ? Number(firstMark[0]) : 1,
+      negativeMark: Number(firstMark[1]) >= 0 ? Number(firstMark[1]) : 0.25,
+    };
+
+    setCachedPortal(cacheKey, result, 15 * 60_000);
+    return result;
+  }
+
+  interface TbTopicMeta {
+    id: string;
+    title: string;
+    url: string;
+    bookId: string;
+    bookTitle: string;
+    subjectGroup: string;
+  }
+
+  function resolveTbBookMeta(cleanTitle: string): { bookId: string; bookTitle: string; subjectGroup: string } {
+    const t = cleanTitle.toLowerCase();
+    if (/\b(?:polity|constitution|parliament|fundamental|president|governor|panchayat|amendment|judiciary|supreme court|election|citizen|lok sabha|rajya sabha)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}polity`, bookTitle: 'RaavanKingX · Indian Polity & Constitution Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:history|harappan|indus|vedic|maurya|gupta|mughal|delhi sultanate|british|gandhi|revolt|1857|freedom|buddh|jain|maratha|chola|vijayanagara|ancient india|medieval india|modern india)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}history`, bookTitle: 'RaavanKingX · Indian History & Culture Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:geography|river|mountain|climate|monsoon|soil|plateau|island|ocean|solar system|atmosphere|biosphere|national park|agriculture|mineral|forest|earthquake|volcano)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}geography`, bookTitle: 'RaavanKingX · Geography & Environment Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:economy|economics|gdp|rbi|monetary|fiscal|budget|inflation|banking|tax|gst|five year plan|niti aayog|poverty|unemployment|market|demand|supply)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}economy`, bookTitle: 'RaavanKingX · Economics, Banking & Finance Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:percentage|profit|loss|ratio|proportion|average|interest|time and work|speed|distance|train|boat|algebra|geometry|trigonometry|mensuration|number system|hcf|lcm|permutation|probability|logarithm|simplification|quadratic|fraction|decimal|surds|calculus|matrix|matrices)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}maths`, bookTitle: 'RaavanKingX · Quantitative Aptitude & Maths Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:reasoning|coding|decoding|analogy|syllogism|blood relation|direction|seating|puzzle|series|dice|mirror|venn diagram|clock|calendar|statement|ranking|missing number|non verbal)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}reasoning`, bookTitle: 'RaavanKingX · Reasoning & Mental Ability Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:english|grammar|tense|voice|narration|preposition|conjunction|synonym|antonym|idiom|phrase|one word|spelling|error|comprehension|cloze|sentence correction|vocabulary|noun|pronoun|verb|adjective|adverb)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}english`, bookTitle: 'RaavanKingX · English Grammar & Vocab Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:physics|chemistry|biology|cell|vitamin|disease|human body|blood|digestive|nervous|acid|base|salt|periodic|atom|optics|electricity|magnet|newton|thermodynamics|genetics|botany|zoology)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}science`, bookTitle: 'RaavanKingX · General Science (Phy/Chem/Bio) Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:computer|operating system|dbms|sql|network|osi|html|cyber|internet|memory|cpu|software|ms excel|ms word|protocol|binary|java|python|c\+\+|algorithm|data structure)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}computer`, bookTitle: 'RaavanKingX · Computer & IT Awareness Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:hindi|sandhi|samas|alankar|ras|chhand|muhavare|vilom|paryayvachi|karak|kriya|sangya|sarvanam)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}hindi`, bookTitle: 'RaavanKingX · General Hindi Grammar Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:current affairs|award|sports|book|author|dance|festival|temple|unesco|organization|headquarter|capital|currency|defence|isro)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}current-gk`, bookTitle: 'RaavanKingX · Static GK & Current Affairs Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:teaching|pedagogy|learning|curriculum|child development|cdp|ctet|classroom|inclusive education)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}teaching`, bookTitle: 'RaavanKingX · Teaching & Pedagogy (TET) Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:accounting|auditing|commerce|management|marketing|contract act|evidence act|constitution act|law|ipc|crpc|company law)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}commerce-law`, bookTitle: 'RaavanKingX · Commerce, Accounts & Law Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:electrical|circuit|transformer|motor|generator|thevenin|induction|ac |dc |power system|control system|semiconductor|diode|transistor|amplifier|digital electronics)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}eng-electrical`, bookTitle: 'RaavanKingX · Electrical & Electronics (JE/AE) Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    if (/\b(?:mechanical|civil|fluid|strength of materials|concrete|surveying|structural|soil mechanics|hydration|boiler|ic engine|machining|casting|welding|manufacturing)\b/.test(t)) {
+      return { bookId: `${TB_BOOK_PREFIX}eng-mech-civil`, bookTitle: 'RaavanKingX · Mechanical & Civil (JE/AE) Mock Series', subjectGroup: 'Full Mock Tests' };
+    }
+    return { bookId: `${TB_BOOK_PREFIX}general-practice`, bookTitle: 'RaavanKingX · Topic-Wise Practice MCQ Compendium', subjectGroup: 'Full Mock Tests' };
+  }
+
+  function decodeTbSlugTitle(rawSlug: string): string {
+    let decoded = rawSlug;
+    try {
+      decoded = decodeURIComponent(rawSlug);
+    } catch {
+      decoded = rawSlug;
+    }
+    const clean = scrubCompetitorBranding(
+      decoded
+        .replace(/^mcq-on-/i, '')
+        .replace(/-/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim(),
+      true
+    );
+    if (!clean) return '';
+    return clean.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+  }
+
+  async function fetchTestbookIndex(): Promise<TbTopicMeta[]> {
+    const cached = getCachedPortal<TbTopicMeta[]>('tb_topics_index');
+    if (cached) return cached;
+
+    const res = await fetch(`${TB_ORIGIN}/objective-questions/mcq_sitemap/mcq-on.xml`, {
+      headers: {
+        Accept: 'application/xml,text/xml',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(16000),
+    });
+    if (!res.ok) throw new Error(`Testbook sitemap HTTP ${res.status}`);
+    const xml = await res.text();
+
+    const normalized: TbTopicMeta[] = [];
+    const seenIds = new Set<string>();
+    const locMatches = xml.matchAll(/<loc>(https:\/\/testbook\.com\/objective-questions\/[^<]+)<\/loc>/gi);
+
+    for (const m of locMatches) {
+      const url = m[1].trim();
+      const tail = url.slice(`${TB_ORIGIN}/objective-questions/`.length);
+      const sepIdx = tail.lastIndexOf('--');
+      if (sepIdx <= 0) continue;
+      const slugPart = tail.slice(0, sepIdx);
+      const hexId = tail.slice(sepIdx + 2).replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!hexId || seenIds.has(hexId)) continue;
+      const title = decodeTbSlugTitle(slugPart);
+      if (!title || /[^\x20-\x7e]/.test(title) && title.length < 3) continue;
+      seenIds.add(hexId);
+
+      const { bookId, bookTitle, subjectGroup } = resolveTbBookMeta(title);
+      normalized.push({
+        id: hexId,
+        title,
+        url,
+        bookId,
+        bookTitle,
+        subjectGroup,
+      });
+    }
+
+    if (normalized.length > 0) {
+      setCachedPortal('tb_topics_index', normalized, 30 * 60_000);
+    }
+    return normalized;
+  }
+
+  function stripTbHtmlToText(rawHtml: string): string {
+    if (!rawHtml) return '';
+    const clean = rawHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ');
+    const plain = decodeHtmlEntities(clean)
+      .replace(/\u00a0/g, ' ')
+      .replace(/\\(?:left|right|rm|text|mathrm|mathbf|displaystyle)\b/g, ' ')
+      .replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '($1/$2)')
+      .replace(/\\sqrt\s*\{([^{}]+)\}/g, '√($1)')
+      .replace(/\\times\b/g, '×')
+      .replace(/\\div\b/g, '÷')
+      .replace(/\\pm\b/g, '±')
+      .replace(/\\(?:leq|le)\b/g, '≤')
+      .replace(/\\(?:geq|ge)\b/g, '≥')
+      .replace(/\\neq\b/g, '≠')
+      .replace(/\\approx\b/g, '≈')
+      .replace(/\\pi\b/g, 'π')
+      .replace(/\\theta\b/g, 'θ')
+      .replace(/\\alpha\b/g, 'α')
+      .replace(/\\beta\b/g, 'β')
+      .replace(/\\degree\b/g, '°')
+      .replace(/\\\(|\\\)|\\\[|\\\]/g, ' ');
+    return scrubCompetitorBranding(
+      plain
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim(),
+      false
+    );
+  }
+
+  async function fetchTestbookChapter(topicMeta: TbTopicMeta): Promise<BoeParsedChapter> {
+    const safeTopicId = topicMeta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    const cacheKey = `tb_topic_${safeTopicId}`;
+    const cached = getCachedPortal<BoeParsedChapter>(cacheKey);
+    if (cached) return cached;
+
+    const res = await fetch(topicMeta.url, {
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(16000),
+    });
+    if (!res.ok) throw new Error(`Testbook topic HTTP ${res.status}`);
+    const html = await res.text();
+
+    const rawBlocks = html.split('<div class="question-container">').slice(1);
+    const publicQuestions: PortalPublicQuestion[] = [];
+    const answerKey: Record<string, PortalAnswerEntry> = {};
+
+    rawBlocks.forEach((block, idx) => {
+      const qAreaMatch = block.match(/class="[^"]*questionBody[^"]*"[^>]*>([\s\S]*?)<div class="options">/i);
+      const qHtml = qAreaMatch ? qAreaMatch[1] : '';
+      const qText = stripTbHtmlToText(qHtml);
+      if (!qText) return;
+
+      let questionImage: string | undefined;
+      const qImgMatch = qHtml.match(/<(?:amp-)?img[^>]+src=["']([^"']+)["']/i);
+      if (qImgMatch && /^https?:\/\//i.test(qImgMatch[1]) && !/super_logo|mcq-banner/i.test(qImgMatch[1])) {
+        questionImage = qImgMatch[1];
+      }
+
+      const optsBlock = block.match(/<ol class="options-list">([\s\S]*?)<\/ol>/i);
+      const rawOpts = optsBlock
+        ? [...optsBlock[1].matchAll(/<li class="option"[^>]*>([\s\S]*?)<\/li>/gi)]
+            .map((m) => stripTbHtmlToText(m[1]))
+            .filter(Boolean)
+        : [];
+      if (rawOpts.length < 2) return;
+
+      const ansCardMatch = block.match(/<div class="card answer-card">[\s\S]*?Option\s*(\d+)\s*:/i);
+      const ansOneBased = ansCardMatch ? Number.parseInt(ansCardMatch[1], 10) : 0;
+      const optLimit = Math.max(4, Math.min(5, ansOneBased || 4));
+      const finalOpts = rawOpts.slice(0, optLimit);
+      const ansIdx = ansOneBased >= 1 && ansOneBased <= finalOpts.length ? ansOneBased - 1 : -1;
+
+      let solHtml = '';
+      const solStart = block.indexOf('<div class="solution">');
+      if (solStart >= 0) {
+        const afterSol = block.slice(solStart + '<div class="solution">'.length);
+        const solEnd = afterSol.search(/<\/div>\s*(?:<\/div>|<div class="card|<a |<script|$)/i);
+        solHtml = solEnd >= 0 ? afterSol.slice(0, solEnd) : afterSol.slice(0, 6000);
+      }
+      const cleanExp = stripTbHtmlToText(solHtml);
+
+      const qid = `${safeTopicId}__q_${idx + 1}`;
+      publicQuestions.push({
+        id: qid,
+        chapterId: topicMeta.id,
+        question: { en: qText, hi: qText },
+        options: { en: finalOpts, hi: finalOpts },
+        ...(questionImage ? { questionImage } : {}),
+      });
+
+      if (ansIdx >= 0) {
+        answerKey[qid] = {
+          answer: ansIdx,
+          explanation: { en: cleanExp, hi: cleanExp },
+        };
+      } else {
+        answerKey[qid] = {
+          answer: 0,
+          ungraded: true,
+          explanation: { en: cleanExp, hi: cleanExp },
+        };
+      }
+    });
+
+    if (publicQuestions.length === 0) {
+      throw new Error('No questions extracted from Testbook topic page');
+    }
+
+    const result: BoeParsedChapter = {
+      publicQuestions,
+      answerKey,
+      durationMinutes: Math.max(10, Math.round(publicQuestions.length * 0.8)),
+      marksPerQuestion: 2,
+      negativeMark: 0.5,
+    };
+
+    setCachedPortal(cacheKey, result, 15 * 60_000);
+    return result;
+  }
+
   async function requireActivatedDevice(req: Request, res: Response, next: NextFunction) {
     await hydrateStoreFromPublicFirestore(false);
     if (!storeState.siteSettings.websiteOpen) {
@@ -4228,18 +8341,49 @@ export async function createApp() {
         return;
       }
     }
-    if (storeState.keySettings.keyVerificationRequired === false) {
-      next();
-      return;
-    }
-    if (!deviceId) {
-      res.status(401).json({ error: 'Valid Device ID is required.' });
-      return;
-    }
-    const status = getDeviceActivationStatus(storeState, deviceId);
-    if (!status.activated) {
-      res.status(403).json({ error: 'Device is not activated. Please activate an Access Key.' });
-      return;
+    if (storeState.keySettings.keyVerificationRequired === true) {
+      if (!deviceId) {
+        res.status(403).json({
+          error: 'Device verification is required. Please verify an access key to continue.',
+          code: 'KEY_REQUIRED',
+        });
+        return;
+      }
+      const status = getDeviceActivationStatus(storeState, deviceId);
+      if (!status.activated) {
+        res.status(403).json({
+          error: 'Access key verification is active. Please enter or generate a valid key.',
+          code: 'KEY_REQUIRED',
+        });
+        return;
+      }
+      // Cryptographically bind request to the server-signed activation token so guessed deviceIds cannot impersonate another user
+      const isMediaDocGet =
+        req.method === 'GET' &&
+        (req.path === '/api/ncert/cover' ||
+          req.path === '/api/ncert/pdf' ||
+          req.path === '/api/rkx-books/asset' ||
+          req.path.startsWith('/api/rkx-books/pdf/') ||
+          req.path.startsWith('/api/rkx-books/chapter-reader/'));
+      const providedToken =
+        (typeof req.headers['x-activation-token'] === 'string' && req.headers['x-activation-token'].trim()) ||
+        (isMediaDocGet && typeof req.query.token === 'string' ? req.query.token.trim() : '');
+      if (!providedToken) {
+        res.status(403).json({
+          error: 'Signed device verification token required. Please refresh or re-verify your key.',
+          code: 'KEY_REQUIRED',
+        });
+        return;
+      }
+      const verified = verifySignedPayload<{ did?: string; exp?: number }>(providedToken);
+      if (!verified || !verified.did || !sameId(verified.did, deviceId) || (verified.exp && Date.now() > verified.exp)) {
+        securityLog('WARN', 'ACTIVATION_TOKEN_INVALID', { ip: getClientIp(req), path: req.path });
+        res.status(403).json({
+          error: 'Invalid or expired device verification token. Please verify your access key again.',
+          code: 'KEY_REQUIRED',
+        });
+        return;
+      }
     }
     next();
   }
@@ -4250,7 +8394,7 @@ export async function createApp() {
       return cached;
     }
 
-    const [primaryRes, gkRes, spidyRes, ankitRes] = await Promise.allSettled([
+    const [primaryRes, gkRes, spidyRes, ankitRes, boeRes, tbRes] = await Promise.allSettled([
       fetch(`${UPSTREAM_BOOK_ORIGIN}/api/books`, {
         headers: {
           Accept: 'application/json',
@@ -4265,6 +8409,8 @@ export async function createApp() {
       fetchGkCompilationIndex(),
       fetchSpidyPackages(),
       fetchAnkitQuizzes(),
+      fetchBoeIndex(),
+      fetchTestbookIndex(),
     ]);
 
     const primaryBooks =
@@ -4346,14 +8492,1302 @@ export async function createApp() {
       }
     }
 
+    const boeBooks: Array<Record<string, unknown>> = [];
+    if (boeRes.status === 'fulfilled') {
+      const grouped = new Map<string, { id: string; name: string; category: string; tests: BoeTestMeta[] }>();
+      for (const t of boeRes.value) {
+        let entry = grouped.get(t.bookId);
+        if (!entry) {
+          entry = { id: t.bookId, name: t.bookTitle, category: t.category, tests: [] };
+          grouped.set(t.bookId, entry);
+        }
+        entry.tests.push(t);
+      }
+      for (const entry of grouped.values()) {
+        const estQs = entry.tests.reduce((sum, t) => {
+          const cachedTest = getCachedPortal<BoeParsedChapter>(`boe_test_${t.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`);
+          return sum + (cachedTest ? cachedTest.publicQuestions.length : Math.min(200, t.maxMarks || 100));
+        }, 0);
+        boeBooks.push({
+          id: entry.id,
+          name: entry.name,
+          subject: entry.category === 'Current Affairs' ? 'Current Affairs' : 'Full Mock Tests',
+          chapters: entry.tests.length,
+          questions: estQs,
+          isMockSeries: true,
+          autoTranslate: false,
+        });
+      }
+    }
+
+    const tbBooks: Array<Record<string, unknown>> = [];
+    if (tbRes.status === 'fulfilled') {
+      const grouped = new Map<string, { id: string; name: string; subject: string; topics: TbTopicMeta[] }>();
+      for (const topic of tbRes.value) {
+        let entry = grouped.get(topic.bookId);
+        if (!entry) {
+          entry = { id: topic.bookId, name: topic.bookTitle, subject: topic.subjectGroup, topics: [] };
+          grouped.set(topic.bookId, entry);
+        }
+        entry.topics.push(topic);
+      }
+      for (const entry of grouped.values()) {
+        tbBooks.push({
+          id: entry.id,
+          name: entry.name,
+          subject: entry.subject,
+          chapters: entry.topics.length,
+          questions: entry.topics.length * 15,
+          isMockSeries: true,
+          autoTranslate: false,
+        });
+      }
+    }
+
     // Put Full Mock Series & Primary Books together cleanly
-    const combined = [...primaryBooks, ...spidyBooks, ...ankitBooks, ...gkBooks];
-    const coreSourcesOk = spidyBooks.length > 0 && ankitBooks.length > 0 && gkBooks.length > 0;
+    const combined = [...primaryBooks, ...boeBooks, ...tbBooks, ...spidyBooks, ...ankitBooks, ...gkBooks];
+    const coreSourcesOk =
+      boeBooks.length > 0 && tbBooks.length > 0 && spidyBooks.length > 0 && ankitBooks.length > 0 && gkBooks.length > 0;
     if (combined.length > 0) {
       setCachedPortal('upstream_books_list', combined, coreSourcesOk ? 10 * 60_000 : 60_000);
     }
     return combined;
   }
+
+  // ---------------------------------------------------------------------------
+  // Recent Tests Hub (Protected — 14 Batches, 80 Subjects, 5,623 Sets, 177k+ Qs)
+  // ---------------------------------------------------------------------------
+  interface RecentTestBatch {
+    id: string;
+    title: string;
+    subtitle: string;
+    icon: string;
+    badge: string;
+  }
+  interface RecentTestSubject {
+    id: string;
+    title: string;
+    icon: string;
+    batch: string;
+  }
+  interface RecentTestGroup {
+    id: string;
+    title: string;
+    subject: string;
+    icon: string;
+  }
+  interface RecentTestTopic {
+    id: string;
+    group: string;
+    part: string;
+    title: string;
+    icon: string;
+    duration: string;
+    timeSeconds: number;
+    n: number;
+  }
+  interface RecentTestCatalogCache {
+    batches: RecentTestBatch[];
+    subjects: RecentTestSubject[];
+    groups: RecentTestGroup[];
+    topics: RecentTestTopic[];
+    totalSets: number;
+    totalQuestions: number;
+    subjectsMap: Map<string, RecentTestSubject>;
+    groupsMap: Map<string, RecentTestGroup>;
+    topicsMap: Map<string, RecentTestTopic>;
+  }
+  interface RawRedQuestion {
+    q?: unknown;
+    tag?: unknown;
+    opts?: unknown;
+    ans?: unknown;
+    sol?: unknown;
+  }
+  interface ParsedRecentQuestion {
+    id: string;
+    qEn: string;
+    qHi: string;
+    qImages: string[];
+    tag: string;
+    opts: Array<{ en: string; hi: string }>;
+    ans: number;
+    solEn: string;
+    solHi: string;
+  }
+
+  let recentCatalogCache: RecentTestCatalogCache | null = null;
+  const recentSubjectCache = new Map<string, { fetchedAt: number; topics: Record<string, ParsedRecentQuestion[]> }>();
+  const RECENT_SUBJECT_CACHE_MAX = 10;
+  const RECENT_SUBJECT_TTL_MS = 60 * 60_000;
+
+  function loadRecentTestCatalog(): RecentTestCatalogCache | null {
+    if (recentCatalogCache) return recentCatalogCache;
+    const filePath = path.resolve(process.cwd(), 'data', 'redrmy-catalog.json');
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+        batches?: RecentTestBatch[];
+        subjects?: RecentTestSubject[];
+        groups?: RecentTestGroup[];
+        topics?: RecentTestTopic[];
+      };
+      if (
+        !Array.isArray(parsed.batches) ||
+        !Array.isArray(parsed.subjects) ||
+        !Array.isArray(parsed.groups) ||
+        !Array.isArray(parsed.topics)
+      ) {
+        return null;
+      }
+      const subjectsMap = new Map<string, RecentTestSubject>();
+      const groupsMap = new Map<string, RecentTestGroup>();
+      const topicsMap = new Map<string, RecentTestTopic>();
+      for (const s of parsed.subjects) {
+        if (s?.id && /^[a-zA-Z0-9_-]{1,64}$/.test(s.id)) subjectsMap.set(s.id, s);
+      }
+      for (const g of parsed.groups) {
+        if (g?.id) groupsMap.set(g.id, g);
+      }
+      let totalQuestions = 0;
+      for (const t of parsed.topics) {
+        if (t?.id) topicsMap.set(t.id, t);
+        totalQuestions += Number(t?.n) || 0;
+      }
+      recentCatalogCache = {
+        batches: parsed.batches,
+        subjects: parsed.subjects,
+        groups: parsed.groups,
+        topics: parsed.topics,
+        totalSets: parsed.topics.length,
+        totalQuestions,
+        subjectsMap,
+        groupsMap,
+        topicsMap,
+      };
+      return recentCatalogCache;
+    } catch {
+      return null;
+    }
+  }
+
+  function decodeHtmlEntitiesBasic(input: string): string {
+    return input
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : '';
+      })
+      .replace(/&#(\d+);/g, (_m, dec) => {
+        const code = Number.parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : '';
+      });
+  }
+
+  function stripHtmlToText(html: string): string {
+    const withBreaks = html
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(div|p|li|tr|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, '');
+    return decodeHtmlEntitiesBasic(withBreaks)
+      .replace(/redrmytest|redrmyaio|redrmy/gi, '')
+      .replace(/pareeksha\s*kendra|\bpareeksha\b|\bankit\s*prep\b|\bankitprep\b|\bsph\b/gi, 'RaavanKingX')
+      .replace(/RaavanKingX(?:\s+RaavanKingX)+/gi, 'RaavanKingX')
+      .replace(/\r/g, '')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function parseBilingualHtmlField(raw: unknown): { en: string; hi: string; images: string[] } {
+    const str = typeof raw === 'string' ? raw : '';
+    if (!str) return { en: '', hi: '', images: [] };
+    const images: string[] = [];
+    const imgRegex = /<img[^>]+src=["'](https:\/\/[^"'\s]+)["']/gi;
+    let imgMatch: RegExpExecArray | null;
+    while ((imgMatch = imgRegex.exec(str)) !== null && images.length < 4) {
+      const candidate = imgMatch[1].trim();
+      if (isSafeExternalUrl(candidate, false)) {
+        images.push(candidate);
+      }
+    }
+    const hiParts: string[] = [];
+    let enRaw = str;
+    const hiRegex = /<(div|span)[^>]*class=["'][^"']*\bhi\b[^"']*["'][^>]*>([\s\S]*?)<\/\1>/gi;
+    enRaw = enRaw.replace(hiRegex, (_m, _tag, inner: string) => {
+      const clean = stripHtmlToText(inner);
+      if (clean) hiParts.push(clean);
+      return '\n';
+    });
+    const en = stripHtmlToText(enRaw);
+    const hi = hiParts.join('\n').trim();
+    return { en, hi, images };
+  }
+
+  function parseRawQuestionList(topicId: string, list: RawRedQuestion[]): ParsedRecentQuestion[] {
+    const out: ParsedRecentQuestion[] = [];
+    for (let i = 0; i < list.length && i < 300; i++) {
+      const item = list[i];
+      if (!item || typeof item !== 'object') continue;
+      const qParsed = parseBilingualHtmlField(item.q);
+      const rawOpts = Array.isArray(item.opts) ? item.opts.slice(0, 6) : [];
+      const opts = rawOpts.map((o) => {
+        const parsed = parseBilingualHtmlField(o);
+        return { en: parsed.en, hi: parsed.hi };
+      });
+      if (!qParsed.en && !qParsed.hi && qParsed.images.length === 0) continue;
+      if (opts.length < 2) continue;
+      const ansRaw = Number(item.ans);
+      const ans = Number.isFinite(ansRaw) && ansRaw >= 0 && ansRaw < opts.length ? Math.floor(ansRaw) : 0;
+      const solParsed = parseBilingualHtmlField(item.sol);
+      const tag = typeof item.tag === 'string' ? stripHtmlToText(item.tag).slice(0, 120) : '';
+      out.push({
+        id: `${topicId}_q${i + 1}`,
+        qEn: qParsed.en,
+        qHi: qParsed.hi,
+        qImages: qParsed.images,
+        tag,
+        opts,
+        ans,
+        solEn: solParsed.en,
+        solHi: solParsed.hi,
+      });
+    }
+    return out;
+  }
+
+  async function loadRecentSubjectTopics(subjectId: string): Promise<Record<string, ParsedRecentQuestion[]> | null> {
+    const cat = loadRecentTestCatalog();
+    if (!cat || !cat.subjectsMap.has(subjectId)) return null;
+    const cached = recentSubjectCache.get(subjectId);
+    if (cached && Date.now() - cached.fetchedAt < RECENT_SUBJECT_TTL_MS) {
+      // Refresh LRU order
+      recentSubjectCache.delete(subjectId);
+      recentSubjectCache.set(subjectId, cached);
+      return cached.topics;
+    }
+    const upstreamUrl = `https://redrmytest.vercel.app/data/subjects/${encodeURIComponent(subjectId)}.js`;
+    const r = await fetch(upstreamUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/javascript,text/javascript,*/*',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!r.ok) return null;
+    const jsText = await r.text();
+    if (!jsText || jsText.length > 20 * 1024 * 1024) return null;
+    const sandbox: { window: { RED_Q: Record<string, unknown> } } = { window: { RED_Q: {} } };
+    vm.runInNewContext(jsText, sandbox, { timeout: 2500 });
+    const rawMap = sandbox.window?.RED_Q;
+    if (!rawMap || typeof rawMap !== 'object') return null;
+
+    const parsedTopics: Record<string, ParsedRecentQuestion[]> = {};
+    for (const [tid, qList] of Object.entries(rawMap)) {
+      if (Array.isArray(qList)) {
+        parsedTopics[tid] = parseRawQuestionList(tid, qList as RawRedQuestion[]);
+      }
+    }
+    if (recentSubjectCache.size >= RECENT_SUBJECT_CACHE_MAX) {
+      const oldestKey = recentSubjectCache.keys().next().value;
+      if (oldestKey) recentSubjectCache.delete(oldestKey);
+    }
+    recentSubjectCache.set(subjectId, { fetchedAt: Date.now(), topics: parsedTopics });
+    return parsedTopics;
+  }
+
+  app.get('/api/portal/recent-tests/catalog', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, (_req, res) => {
+    const cat = loadRecentTestCatalog();
+    if (!cat) {
+      res.status(503).json({ error: 'Recent tests catalog is unavailable.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.json({
+      ok: true,
+      totalBatches: cat.batches.length,
+      totalSubjects: cat.subjects.length,
+      totalSets: cat.totalSets,
+      totalQuestions: cat.totalQuestions,
+      batches: cat.batches,
+      subjects: cat.subjects,
+      groups: cat.groups,
+      topics: cat.topics,
+    });
+  });
+
+  app.get('/api/portal/recent-tests/questions', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const subjectId = sanitizeId(req.query.subjectId, 64);
+    const topicId = sanitizeId(req.query.topicId, 128);
+    if (!subjectId || !topicId) {
+      res.status(400).json({ error: 'Valid subjectId and topicId are required.' });
+      return;
+    }
+    const cat = loadRecentTestCatalog();
+    if (!cat || !cat.subjectsMap.has(subjectId)) {
+      res.status(404).json({ error: 'Test subject not found.' });
+      return;
+    }
+    const topicMeta = cat.topicsMap.get(topicId);
+    if (!topicMeta) {
+      res.status(404).json({ error: 'Test set not found.' });
+      return;
+    }
+    try {
+      const subjectTopics = await loadRecentSubjectTopics(subjectId);
+      const questions = subjectTopics?.[topicId] || [];
+      if (!questions.length) {
+        res.status(404).json({ error: 'Questions for this test set could not be loaded.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.json({
+        ok: true,
+        subjectId,
+        topic: topicMeta,
+        total: questions.length,
+        questions,
+      });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch questions right now. Please try again.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Real-Time Student Rank & Highest Usage Leaderboard System (100% Real Data)
+  // -------------------------------------------------------------------------
+
+  const LEADERBOARD_COLORS = [
+    '#06b6d4',
+    '#8b5cf6',
+    '#f59e0b',
+    '#10b981',
+    '#ec4899',
+    '#3b82f6',
+    '#f97316',
+    '#14b8a6',
+    '#e11d48',
+    '#6366f1',
+  ];
+
+  function derivePublicPlayerId(deviceId: string): { playerId: string; playerTag: string; deviceIdHash: string } {
+    const hash = crypto
+      .createHash('sha256')
+      .update(`rkx_lb_v1:${deviceId.trim().toLowerCase()}`)
+      .digest('hex');
+    const short = hash.slice(0, 16);
+    return {
+      playerId: `rkx_${short}`,
+      playerTag: `RKX-${hash.slice(0, 4).toUpperCase()}`,
+      deviceIdHash: hash,
+    };
+  }
+
+  function sanitizeStudentName(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw
+      .replace(/<[^>]*>/g, '')
+      .replace(/[\x00-\x1f\x7f]/g, ' ')
+      .replace(/[<>"{}`\\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length < 2 || cleaned.length > 40) return null;
+    return cleaned;
+  }
+
+  function getAvatarColorForPlayer(playerId: string): string {
+    let sum = 0;
+    for (let i = 0; i < playerId.length; i++) sum += playerId.charCodeAt(i);
+    return LEADERBOARD_COLORS[sum % LEADERBOARD_COLORS.length];
+  }
+
+  function getStudentInitials(name: string): string {
+    const parts = name.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return 'ST';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  }
+
+  function computeRankScore(p: {
+    totalScore: number;
+    totalUsageSeconds: number;
+    totalQuestions: number;
+    totalMocks: number;
+    avgAccuracy: number;
+    currentStreak: number;
+  }): number {
+    const scorePoints = Math.max(0, p.totalScore);
+    const usagePoints = Math.round(Math.max(0, p.totalUsageSeconds) / 60) * 1.5;
+    const volumePoints = Math.max(0, p.totalQuestions) * 0.5 + Math.max(0, p.totalMocks) * 10;
+    const accuracyBonus =
+      p.totalMocks >= 1 ? Math.round((Math.max(0, Math.min(100, p.avgAccuracy)) / 100) * Math.min(p.totalMocks, 20) * 5) : 0;
+    const streakBonus = Math.max(0, p.currentStreak) * 15;
+    return Math.max(0, Math.round(scorePoints + usagePoints + volumePoints + accuracyBonus + streakBonus));
+  }
+
+  function getRankTier(rankScore: number): string {
+    if (rankScore >= 10000) return 'Legend';
+    if (rankScore >= 4000) return 'Grandmaster';
+    if (rankScore >= 1500) return 'Pro Scholar';
+    if (rankScore >= 500) return 'Fighter';
+    if (rankScore >= 100) return 'Rising Star';
+    return 'Aspirant';
+  }
+
+  function getPrevIstDateKey(daysAgo = 1): string {
+    return getIstDateKey(Date.now() - daysAgo * 86_400_000);
+  }
+
+  function updateStreakForToday(p: LeaderboardProfileRecord) {
+    const today = getIstDateKey();
+    if (p.lastActiveDateIst === today) return;
+    const yesterday = getPrevIstDateKey(1);
+    if (p.lastActiveDateIst === yesterday) {
+      p.currentStreak = Math.max(1, (p.currentStreak || 0) + 1);
+    } else {
+      p.currentStreak = 1;
+    }
+    p.longestStreak = Math.max(p.longestStreak || 0, p.currentStreak);
+    p.activeDays = Math.max(1, (p.activeDays || 0) + 1);
+    p.lastActiveDateIst = today;
+  }
+
+  function pruneOldDailyBuckets(buckets: Record<string, LeaderboardDailyBucket>) {
+    const cutoff = getPrevIstDateKey(35);
+    for (const k of Object.keys(buckets)) {
+      if (k < cutoff) delete buckets[k];
+    }
+  }
+
+  type LeaderboardCat = 'overall' | 'score' | 'usage' | 'accuracy' | 'streak';
+  type LeaderboardPer = 'all' | 'today' | 'week';
+
+  function getLast7IstDateKeys(): Array<{ key: string; label: string }> {
+    const out: Array<{ key: string; label: string }> = [];
+    for (let i = 6; i >= 0; i--) {
+      const ms = Date.now() - i * 86_400_000;
+      const key = getIstDateKey(ms);
+      const d = new Date(ms + 5.5 * 3600_000);
+      const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const label = i === 0 ? 'Today' : `${dayNames[d.getUTCDay()]} ${d.getUTCDate()}`;
+      out.push({ key, label });
+    }
+    return out;
+  }
+
+  function computeLeaderboardProjection(
+    store: ServerStore,
+    opts: {
+      category: LeaderboardCat;
+      period: LeaderboardPer;
+      search: string;
+      tierFilter?: string;
+      callerPlayerId: string;
+      limit?: number;
+    }
+  ) {
+    const allProfiles = Object.values(store.leaderboardProfiles || {}).filter((p) => p && p.isPublic !== false);
+    const todayKey = getIstDateKey();
+    const last7 = getLast7IstDateKeys();
+    const weekKeys = new Set<string>(last7.map((d) => d.key));
+
+    const projected = allProfiles
+      .map((p) => {
+        const buckets = p.dailyBuckets || {};
+        const weeklyUsageSec = last7.map((d) => buckets[d.key]?.usageSeconds || 0);
+        if (opts.period === 'all') {
+          const rs = computeRankScore(p);
+          return {
+            playerId: p.playerId,
+            playerTag: p.playerTag,
+            displayName: p.displayName,
+            initials: getStudentInitials(p.displayName),
+            avatarColor: p.avatarColor || getAvatarColorForPlayer(p.playerId),
+            isMe: p.playerId === opts.callerPlayerId,
+            totalMocks: p.totalMocks || 0,
+            totalQuestions: p.totalQuestions || 0,
+            totalCorrect: p.totalCorrect || 0,
+            totalWrong: p.totalWrong || 0,
+            totalScore: Number((p.totalScore || 0).toFixed(2)),
+            bestScore: Number((p.bestScore || 0).toFixed(2)),
+            avgAccuracy: p.avgAccuracy || 0,
+            totalUsageSeconds: p.totalUsageSeconds || 0,
+            currentStreak: p.currentStreak || 0,
+            longestStreak: p.longestStreak || 0,
+            activeDays: p.activeDays || 0,
+            rankScore: rs,
+            tier: getRankTier(rs),
+            lastActiveAt: p.lastActiveAt || p.updatedAt,
+            weeklyUsageSec,
+          };
+        }
+        let mocks = 0;
+        let questions = 0;
+        let correct = 0;
+        let wrong = 0;
+        let score = 0;
+        let usageSeconds = 0;
+        for (const [dayKey, b] of Object.entries(buckets)) {
+          if (opts.period === 'today' ? dayKey === todayKey : weekKeys.has(dayKey)) {
+            mocks += b.mocks || 0;
+            questions += b.questions || 0;
+            correct += b.correct || 0;
+            wrong += b.wrong || 0;
+            score += b.score || 0;
+            usageSeconds += b.usageSeconds || 0;
+          }
+        }
+        const attempted = correct + wrong;
+        const avgAccuracy = attempted > 0 ? Math.round((correct / attempted) * 100) : 0;
+        const rankScore = computeRankScore({
+          totalScore: score,
+          totalUsageSeconds: usageSeconds,
+          totalQuestions: questions,
+          totalMocks: mocks,
+          avgAccuracy,
+          currentStreak: p.currentStreak || 0,
+        });
+        return {
+          playerId: p.playerId,
+          playerTag: p.playerTag,
+          displayName: p.displayName,
+          initials: getStudentInitials(p.displayName),
+          avatarColor: p.avatarColor || getAvatarColorForPlayer(p.playerId),
+          isMe: p.playerId === opts.callerPlayerId,
+          totalMocks: mocks,
+          totalQuestions: questions,
+          totalCorrect: correct,
+          totalWrong: wrong,
+          totalScore: Number(score.toFixed(2)),
+          bestScore: Number((p.bestScore || 0).toFixed(2)),
+          avgAccuracy,
+          totalUsageSeconds: usageSeconds,
+          currentStreak: p.currentStreak || 0,
+          longestStreak: p.longestStreak || 0,
+          activeDays: p.activeDays || 0,
+          rankScore,
+          tier: getRankTier(rankScore),
+          lastActiveAt: p.lastActiveAt || p.updatedAt,
+          weeklyUsageSec,
+        };
+      })
+      .filter((row) => {
+        if (opts.period === 'all') return true;
+        return row.totalMocks > 0 || row.totalQuestions > 0 || row.totalUsageSeconds >= 60;
+      });
+
+    projected.sort((a, b) => {
+      switch (opts.category) {
+        case 'score':
+          return b.totalScore - a.totalScore || b.avgAccuracy - a.avgAccuracy || b.totalQuestions - a.totalQuestions;
+        case 'usage':
+          return b.totalUsageSeconds - a.totalUsageSeconds || b.totalMocks - a.totalMocks || b.totalQuestions - a.totalQuestions;
+        case 'accuracy':
+          return b.avgAccuracy - a.avgAccuracy || b.totalQuestions - a.totalQuestions || b.totalMocks - a.totalMocks;
+        case 'streak':
+          return b.currentStreak - a.currentStreak || b.longestStreak - a.longestStreak || b.rankScore - a.rankScore;
+        case 'overall':
+        default:
+          return b.rankScore - a.rankScore || b.totalScore - a.totalScore || b.totalUsageSeconds - a.totalUsageSeconds;
+      }
+    });
+
+    const ranked = projected.map((row, idx) => ({ ...row, rank: idx + 1 }));
+    const myEntry = ranked.find((r) => r.playerId === opts.callerPlayerId) || null;
+    const tierCounts: Record<string, number> = {
+      Legend: 0,
+      Grandmaster: 0,
+      'Pro Scholar': 0,
+      Fighter: 0,
+      'Rising Star': 0,
+      Aspirant: 0,
+    };
+    let totalCorrectAll = 0;
+    let totalAttemptedAll = 0;
+    let activeTodayCount = 0;
+    for (const p of allProfiles) {
+      if (p.dailyBuckets?.[todayKey] && ((p.dailyBuckets[todayKey].usageSeconds || 0) >= 30 || (p.dailyBuckets[todayKey].mocks || 0) > 0)) {
+        activeTodayCount += 1;
+      }
+    }
+    const summaryBase = ranked.reduce(
+      (acc, r) => {
+        acc.totalStudents += 1;
+        acc.totalMocksAll += r.totalMocks;
+        acc.totalQuestionsAll += r.totalQuestions;
+        acc.totalUsageSecondsAll += r.totalUsageSeconds;
+        totalCorrectAll += r.totalCorrect;
+        totalAttemptedAll += r.totalCorrect + r.totalWrong;
+        tierCounts[r.tier] = (tierCounts[r.tier] || 0) + 1;
+        return acc;
+      },
+      { totalStudents: 0, totalMocksAll: 0, totalQuestionsAll: 0, totalUsageSecondsAll: 0 }
+    );
+    const summary = {
+      ...summaryBase,
+      avgAccuracyAll: totalAttemptedAll > 0 ? Math.round((totalCorrectAll / totalAttemptedAll) * 100) : 0,
+      activeTodayCount,
+    };
+
+    const q = opts.search.trim().toLowerCase();
+    const tierWanted = (opts.tierFilter || '').trim();
+    let filtered = q
+      ? ranked.filter((r) => r.displayName.toLowerCase().includes(q) || r.playerTag.toLowerCase().includes(q))
+      : ranked;
+    if (tierWanted && tierWanted !== 'All') {
+      filtered = filtered.filter((r) => r.tier === tierWanted);
+    }
+
+    return {
+      entries: filtered.slice(0, Math.min(200, Math.max(1, opts.limit || 100))),
+      allRanked: ranked,
+      myEntry,
+      summary,
+      tierCounts,
+    };
+  }
+
+  function buildDailyActivitySeries(store: ServerStore, filterPlayerId?: string) {
+    const last7 = getLast7IstDateKeys();
+    const profiles = filterPlayerId
+      ? (store.leaderboardProfiles?.[filterPlayerId] ? [store.leaderboardProfiles[filterPlayerId]] : [])
+      : Object.values(store.leaderboardProfiles || {}).filter((p) => p && p.isPublic !== false);
+
+    return last7.map(({ key, label }) => {
+      let mocks = 0;
+      let questions = 0;
+      let score = 0;
+      let usageSeconds = 0;
+      let correct = 0;
+      let wrong = 0;
+      let activeStudents = 0;
+      for (const p of profiles) {
+        const b = p.dailyBuckets?.[key];
+        if (!b) continue;
+        mocks += b.mocks || 0;
+        questions += b.questions || 0;
+        score += b.score || 0;
+        usageSeconds += b.usageSeconds || 0;
+        correct += b.correct || 0;
+        wrong += b.wrong || 0;
+        if ((b.mocks || 0) > 0 || (b.usageSeconds || 0) >= 30) activeStudents += 1;
+      }
+      const attempted = correct + wrong;
+      return {
+        date: key,
+        label,
+        mocks,
+        questions,
+        score: Number(score.toFixed(2)),
+        usageSeconds,
+        accuracy: attempted > 0 ? Math.round((correct / attempted) * 100) : 0,
+        activeStudents,
+      };
+    });
+  }
+
+  function buildChampions(store: ServerStore, period: LeaderboardPer, callerPlayerId: string) {
+    const pick = (cat: LeaderboardCat) => {
+      const p = computeLeaderboardProjection(store, {
+        category: cat,
+        period,
+        search: '',
+        callerPlayerId,
+        limit: 1,
+      });
+      return p.allRanked[0] || null;
+    };
+    return {
+      overall: pick('overall'),
+      usage: pick('usage'),
+      score: pick('score'),
+      accuracy: pick('accuracy'),
+      streak: pick('streak'),
+    };
+  }
+
+  function formatStudentProfileResponse(profile: LeaderboardProfileRecord, rank: number | null) {
+    return {
+      playerId: profile.playerId,
+      playerTag: profile.playerTag,
+      displayName: profile.displayName,
+      avatarColor: profile.avatarColor,
+      totalMocks: profile.totalMocks,
+      totalQuestions: profile.totalQuestions,
+      totalCorrect: profile.totalCorrect,
+      totalWrong: profile.totalWrong,
+      totalScore: Number((profile.totalScore || 0).toFixed(2)),
+      bestScore: Number((profile.bestScore || 0).toFixed(2)),
+      avgAccuracy: profile.avgAccuracy,
+      totalUsageSeconds: profile.totalUsageSeconds,
+      currentStreak: profile.currentStreak,
+      longestStreak: profile.longestStreak,
+      activeDays: profile.activeDays,
+      rankScore: profile.rankScore,
+      tier: getRankTier(profile.rankScore),
+      rank,
+      lastActiveAt: profile.lastActiveAt,
+      updatedAt: profile.updatedAt,
+    };
+  }
+
+  let leaderboardBroadcastTimer: NodeJS.Timeout | null = null;
+  function scheduleLeaderboardBroadcast() {
+    if (leaderboardBroadcastTimer) return;
+    leaderboardBroadcastTimer = setTimeout(() => {
+      leaderboardBroadcastTimer = null;
+      broadcastVisitorEvent('leaderboard_updated', {
+        updatedAt: new Date().toISOString(),
+        totalStudents: Object.keys(storeState.leaderboardProfiles || {}).length,
+      });
+    }, 1200);
+    leaderboardBroadcastTimer.unref?.();
+  }
+
+  function extractDeviceId(req: Request): string {
+    const rawId =
+      (typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id']) ||
+      (typeof req.query.deviceId === 'string' && req.query.deviceId) ||
+      '';
+    return sanitizeId(rawId) || '';
+  }
+
+  // Get own student leaderboard profile
+  app.get('/api/portal/leaderboard/profile', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, (req, res) => {
+    const deviceId = extractDeviceId(req);
+    if (!deviceId) {
+      res.status(400).json({ error: 'Device ID required.' });
+      return;
+    }
+    const { playerId } = derivePublicPlayerId(deviceId);
+    const profile = storeState.leaderboardProfiles?.[playerId];
+    if (!profile) {
+      res.json({ ok: true, profile: null });
+      return;
+    }
+    const proj = computeLeaderboardProjection(storeState, {
+      category: 'overall',
+      period: 'all',
+      search: '',
+      callerPlayerId: playerId,
+      limit: 1,
+    });
+    res.json({ ok: true, profile: formatStudentProfileResponse(profile, proj.myEntry?.rank ?? null) });
+  });
+
+  // Save/Update student display name
+  app.post('/api/portal/leaderboard/profile', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const deviceId = extractDeviceId(req);
+    if (!deviceId) {
+      res.status(400).json({ error: 'Device ID required.' });
+      return;
+    }
+    const displayName = sanitizeStudentName((req.body as Record<string, unknown> | undefined)?.displayName);
+    if (!displayName) {
+      res.status(400).json({ error: 'Please enter a valid name (2 to 40 characters).' });
+      return;
+    }
+    const { playerId, playerTag, deviceIdHash } = derivePublicPlayerId(deviceId);
+    const nowIso = new Date().toISOString();
+    let saved: LeaderboardProfileRecord | null = null;
+
+    await withTransaction((draft) => {
+      if (!draft.leaderboardProfiles) draft.leaderboardProfiles = {};
+      const existing = draft.leaderboardProfiles[playerId];
+      if (existing) {
+        existing.displayName = displayName;
+        existing.isPublic = true;
+        existing.updatedAt = nowIso;
+        existing.lastActiveAt = nowIso;
+        updateStreakForToday(existing);
+        existing.rankScore = computeRankScore(existing);
+        saved = structuredClone(existing);
+      } else {
+        const created: LeaderboardProfileRecord = {
+          playerId,
+          playerTag,
+          deviceIdHash,
+          displayName,
+          avatarColor: getAvatarColorForPlayer(playerId),
+          isPublic: true,
+          totalMocks: 0,
+          totalQuestions: 0,
+          totalCorrect: 0,
+          totalWrong: 0,
+          totalScore: 0,
+          bestScore: 0,
+          avgAccuracy: 0,
+          totalUsageSeconds: 0,
+          currentStreak: 1,
+          longestStreak: 1,
+          activeDays: 1,
+          lastActiveDateIst: getIstDateKey(),
+          dailyBuckets: {},
+          rankScore: 15,
+          lastActiveAt: nowIso,
+          lastHeartbeatMs: Date.now(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        draft.leaderboardProfiles[playerId] = created;
+        saved = structuredClone(created);
+      }
+      if (Array.isArray(draft.leaderboardAttempts)) {
+        for (const att of draft.leaderboardAttempts) {
+          if (att.playerId === playerId) att.displayName = displayName;
+        }
+      }
+    });
+
+    if (!saved) {
+      res.status(500).json({ error: 'Unable to save profile.' });
+      return;
+    }
+    const finalProfile = saved as LeaderboardProfileRecord;
+    const proj = computeLeaderboardProjection(storeState, {
+      category: 'overall',
+      period: 'all',
+      search: '',
+      callerPlayerId: playerId,
+      limit: 1,
+    });
+    scheduleLeaderboardBroadcast();
+    res.json({ ok: true, profile: formatStudentProfileResponse(finalProfile, proj.myEntry?.rank ?? null) });
+  });
+
+  // Track real active study/usage seconds (strictly wall-clock capped)
+  app.post('/api/portal/leaderboard/heartbeat', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const deviceId = extractDeviceId(req);
+    if (!deviceId) {
+      res.status(400).json({ error: 'Device ID required.' });
+      return;
+    }
+    const { playerId } = derivePublicPlayerId(deviceId);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const requestedDelta = Math.max(0, Math.min(60, Math.floor(Number(body.deltaSec) || 0)));
+    if (requestedDelta === 0) {
+      res.json({ ok: true, addedSec: 0 });
+      return;
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let addedSec = 0;
+    let totalUsageSeconds = 0;
+
+    await withTransaction((draft) => {
+      const p = draft.leaderboardProfiles?.[playerId];
+      if (!p) return;
+      const lastHb = typeof p.lastHeartbeatMs === 'number' ? p.lastHeartbeatMs : nowMs - requestedDelta * 1000;
+      const elapsedSec = Math.max(0, Math.floor((nowMs - lastHb) / 1000));
+      if (elapsedSec < 20) return; // ignore spammy duplicate pings
+      const safeAdd = Math.min(requestedDelta, elapsedSec, 90);
+      if (safeAdd <= 0) return;
+      p.lastHeartbeatMs = nowMs;
+      p.totalUsageSeconds = Math.max(0, (p.totalUsageSeconds || 0) + safeAdd);
+      p.lastActiveAt = nowIso;
+      p.updatedAt = nowIso;
+      updateStreakForToday(p);
+      if (!p.dailyBuckets) p.dailyBuckets = {};
+      const dayKey = getIstDateKey();
+      const bucket = p.dailyBuckets[dayKey] || { mocks: 0, questions: 0, correct: 0, wrong: 0, score: 0, usageSeconds: 0 };
+      bucket.usageSeconds += safeAdd;
+      p.dailyBuckets[dayKey] = bucket;
+      pruneOldDailyBuckets(p.dailyBuckets);
+      p.rankScore = computeRankScore(p);
+      addedSec = safeAdd;
+      totalUsageSeconds = p.totalUsageSeconds;
+    });
+
+    if (addedSec > 0) scheduleLeaderboardBroadcast();
+    res.json({ ok: true, addedSec, totalUsageSeconds });
+  });
+
+  // Record a completed real mock/practice test attempt & recompute ranks
+  app.post('/api/portal/leaderboard/attempt', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+    const deviceId = extractDeviceId(req);
+    if (!deviceId) {
+      res.status(400).json({ error: 'Device ID required.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const { playerId, playerTag, deviceIdHash } = derivePublicPlayerId(deviceId);
+    const maybeName = sanitizeStudentName(body.displayName);
+
+    const total = Math.max(1, Math.min(300, Math.floor(Number(body.total) || 0)));
+    const correct = Math.max(0, Math.min(total, Math.floor(Number(body.correct) || 0)));
+    const wrong = Math.max(0, Math.min(total - correct, Math.floor(Number(body.wrong) || 0)));
+    const skipped = Math.max(0, total - correct - wrong);
+    const maxScore = Math.max(total, Math.min(total * 10, Number(body.maxScore) || total * 2));
+    const rawScore = Number(body.score);
+    const safeScore = Number.isFinite(rawScore)
+      ? Math.max(-total * 5, Math.min(maxScore, Number(rawScore.toFixed(2))))
+      : Number((correct * 2 - wrong * 0.5).toFixed(2));
+    const attempted = correct + wrong;
+    const accuracy = attempted > 0 ? Math.round((correct / attempted) * 100) : 0;
+    const durationSec = Math.max(1, Math.min(18000, Math.floor(Number(body.durationSec) || 0)));
+    const sourceRaw = typeof body.source === 'string' ? body.source : 'book';
+    const source: LeaderboardAttemptRecord['source'] =
+      sourceRaw === 'recent' || sourceRaw === 'smart_mix' || sourceRaw === 'html_mock' ? sourceRaw : 'book';
+    const mode = typeof body.mode === 'string' ? body.mode.slice(0, 24) : 'mock';
+    const testTitle =
+      typeof body.testTitle === 'string' && body.testTitle.trim()
+        ? body.testTitle.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, 120)
+        : 'Mock Test';
+    const clientAttemptId = typeof body.attemptId === 'string' ? sanitizeId(body.attemptId, 80) : '';
+    const attemptId = clientAttemptId || `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    // Anti-cheat sanity check: block physically impossible rapid bulk submissions (e.g., 50+ Qs in < 10s with >= 80% accuracy)
+    if (total >= 50 && durationSec < 10 && accuracy >= 80) {
+      res.status(429).json({ error: 'Submission rejected by fair-play verification.' });
+      return;
+    }
+
+    const beforeProj = computeLeaderboardProjection(storeState, {
+      category: 'overall',
+      period: 'all',
+      search: '',
+      callerPlayerId: playerId,
+      limit: 1,
+    });
+    const previousRank = beforeProj.myEntry?.rank ?? null;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let updatedProfile: LeaderboardProfileRecord | null = null;
+    let pointsEarned = 0;
+    let rejectedReason: string | null = null;
+
+    await withTransaction((draft) => {
+      if (!draft.leaderboardProfiles) draft.leaderboardProfiles = {};
+      if (!Array.isArray(draft.leaderboardAttempts)) draft.leaderboardAttempts = [];
+
+      // Prevent duplicate submission of same attemptId
+      if (clientAttemptId && draft.leaderboardAttempts.some((a) => a.id === clientAttemptId)) {
+        const cur = draft.leaderboardProfiles[playerId];
+        if (cur) updatedProfile = structuredClone(cur);
+        return;
+      }
+
+      let profile = draft.leaderboardProfiles[playerId];
+      if (!profile) {
+        if (!maybeName) {
+          rejectedReason = 'NAME_REQUIRED';
+          return;
+        }
+        profile = {
+          playerId,
+          playerTag,
+          deviceIdHash,
+          displayName: maybeName,
+          avatarColor: getAvatarColorForPlayer(playerId),
+          isPublic: true,
+          totalMocks: 0,
+          totalQuestions: 0,
+          totalCorrect: 0,
+          totalWrong: 0,
+          totalScore: 0,
+          bestScore: 0,
+          avgAccuracy: 0,
+          totalUsageSeconds: 0,
+          currentStreak: 0,
+          longestStreak: 0,
+          activeDays: 0,
+          lastActiveDateIst: '',
+          dailyBuckets: {},
+          rankScore: 0,
+          lastActiveAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        draft.leaderboardProfiles[playerId] = profile;
+      } else {
+        if (maybeName && profile.displayName !== maybeName) {
+          profile.displayName = maybeName;
+        }
+        // Prevent rapid automated submission flooding (15 sec cooldown)
+        if (typeof profile.lastAttemptMs === 'number' && nowMs - profile.lastAttemptMs < 15000) {
+          rejectedReason = 'RATE_LIMIT';
+          return;
+        }
+      }
+
+      const prevScorePts = profile.rankScore || 0;
+      profile.lastAttemptMs = nowMs;
+      profile.totalMocks = (profile.totalMocks || 0) + 1;
+      profile.totalQuestions = (profile.totalQuestions || 0) + total;
+      profile.totalCorrect = (profile.totalCorrect || 0) + correct;
+      profile.totalWrong = (profile.totalWrong || 0) + wrong;
+      profile.totalScore = Number(((profile.totalScore || 0) + safeScore).toFixed(2));
+      profile.bestScore = Math.max(profile.bestScore || 0, safeScore);
+      const totalAttempted = profile.totalCorrect + profile.totalWrong;
+      profile.avgAccuracy = totalAttempted > 0 ? Math.round((profile.totalCorrect / totalAttempted) * 100) : 0;
+      profile.totalUsageSeconds = (profile.totalUsageSeconds || 0) + Math.min(durationSec, 3600);
+      profile.lastActiveAt = nowIso;
+      profile.updatedAt = nowIso;
+      updateStreakForToday(profile);
+
+      if (!profile.dailyBuckets) profile.dailyBuckets = {};
+      const dayKey = getIstDateKey();
+      const bucket = profile.dailyBuckets[dayKey] || { mocks: 0, questions: 0, correct: 0, wrong: 0, score: 0, usageSeconds: 0 };
+      bucket.mocks += 1;
+      bucket.questions += total;
+      bucket.correct += correct;
+      bucket.wrong += wrong;
+      bucket.score = Number((bucket.score + safeScore).toFixed(2));
+      bucket.usageSeconds += Math.min(durationSec, 3600);
+      profile.dailyBuckets[dayKey] = bucket;
+      pruneOldDailyBuckets(profile.dailyBuckets);
+
+      profile.rankScore = computeRankScore(profile);
+      pointsEarned = Math.max(0, profile.rankScore - prevScorePts);
+
+      const attemptRecord: LeaderboardAttemptRecord = {
+        id: attemptId,
+        playerId,
+        displayName: profile.displayName,
+        avatarColor: profile.avatarColor,
+        testTitle,
+        source,
+        mode,
+        total,
+        correct,
+        wrong,
+        skipped,
+        score: safeScore,
+        maxScore,
+        accuracy,
+        durationSec,
+        submittedAt: nowIso,
+      };
+      draft.leaderboardAttempts.unshift(attemptRecord);
+      if (draft.leaderboardAttempts.length > 400) draft.leaderboardAttempts.length = 400;
+
+      updatedProfile = structuredClone(profile);
+    });
+
+    if (rejectedReason === 'NAME_REQUIRED') {
+      res.status(400).json({ error: 'Student name required to record rank.', code: 'NAME_REQUIRED' });
+      return;
+    }
+    if (rejectedReason === 'RATE_LIMIT') {
+      res.status(429).json({ error: 'Please wait a moment before submitting another score.' });
+      return;
+    }
+    if (!updatedProfile) {
+      res.status(500).json({ error: 'Unable to record attempt.' });
+      return;
+    }
+    const finalProfile = updatedProfile as LeaderboardProfileRecord;
+    const afterProj = computeLeaderboardProjection(storeState, {
+      category: 'overall',
+      period: 'all',
+      search: '',
+      callerPlayerId: playerId,
+      limit: 1,
+    });
+    const newRank = afterProj.myEntry?.rank ?? 1;
+    const rankDelta = previousRank !== null ? previousRank - newRank : 0;
+
+    scheduleLeaderboardBroadcast();
+    res.json({
+      ok: true,
+      profile: formatStudentProfileResponse(finalProfile, newRank),
+      rank: newRank,
+      previousRank,
+      rankDelta,
+      pointsEarned,
+      totalStudents: afterProj.summary.totalStudents,
+    });
+  });
+
+  // Public (activated-device) live leaderboard & highest-usage rankings
+  app.get('/api/portal/leaderboard', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, (req, res) => {
+    const deviceId = extractDeviceId(req);
+    const callerPlayerId = deviceId ? derivePublicPlayerId(deviceId).playerId : '';
+    const catRaw = typeof req.query.category === 'string' ? req.query.category : 'overall';
+    const category: LeaderboardCat =
+      catRaw === 'score' || catRaw === 'usage' || catRaw === 'accuracy' || catRaw === 'streak' ? catRaw : 'overall';
+    const perRaw = typeof req.query.period === 'string' ? req.query.period : 'all';
+    const period: LeaderboardPer = perRaw === 'today' || perRaw === 'week' ? perRaw : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 60) : '';
+    const tierFilter = typeof req.query.tier === 'string' ? req.query.tier.slice(0, 32) : '';
+
+    const proj = computeLeaderboardProjection(storeState, {
+      category,
+      period,
+      search,
+      tierFilter,
+      callerPlayerId,
+      limit: 100,
+    });
+
+    const champions = buildChampions(storeState, period, callerPlayerId);
+    const dailySeries = buildDailyActivitySeries(storeState);
+
+    const recentActivity = (storeState.leaderboardAttempts || []).slice(0, 20).map((a) => ({
+      id: a.id,
+      playerId: a.playerId,
+      displayName: a.displayName,
+      avatarColor: a.avatarColor,
+      testTitle: a.testTitle,
+      source: a.source,
+      mode: a.mode,
+      total: a.total,
+      correct: a.correct,
+      wrong: a.wrong,
+      score: a.score,
+      maxScore: a.maxScore,
+      accuracy: a.accuracy,
+      durationSec: a.durationSec,
+      submittedAt: a.submittedAt,
+    }));
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      category,
+      period,
+      entries: proj.entries,
+      myEntry: proj.myEntry,
+      summary: proj.summary,
+      champions,
+      dailySeries,
+      tierCounts: proj.tierCounts,
+      recentActivity,
+      generatedAt: new Date().toISOString(),
+    });
+  });
+
+  // Public (activated-device) student detail & head-to-head comparison (zero PII / deviceId)
+  app.get('/api/portal/leaderboard/player/:playerId', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, (req, res) => {
+    const targetId = sanitizeId(req.params.playerId, 128);
+    if (!targetId) {
+      res.status(400).json({ error: 'Invalid player ID.' });
+      return;
+    }
+    const profile = storeState.leaderboardProfiles?.[targetId];
+    if (!profile || profile.isPublic === false) {
+      res.status(404).json({ error: 'Student profile not found.' });
+      return;
+    }
+    const deviceId = extractDeviceId(req);
+    const callerPlayerId = deviceId ? derivePublicPlayerId(deviceId).playerId : '';
+
+    const cats: LeaderboardCat[] = ['overall', 'usage', 'score', 'accuracy', 'streak'];
+    const ranks: Record<LeaderboardCat, number | null> = {
+      overall: null,
+      usage: null,
+      score: null,
+      accuracy: null,
+      streak: null,
+    };
+    let playerEntry: ReturnType<typeof computeLeaderboardProjection>['allRanked'][number] | null = null;
+    let meEntry: ReturnType<typeof computeLeaderboardProjection>['allRanked'][number] | null = null;
+    let totalStudents = 0;
+
+    for (const c of cats) {
+      const p = computeLeaderboardProjection(storeState, {
+        category: c,
+        period: 'all',
+        search: '',
+        callerPlayerId,
+        limit: 500,
+      });
+      if (c === 'overall') {
+        totalStudents = p.summary.totalStudents;
+        playerEntry = p.allRanked.find((r) => r.playerId === targetId) || null;
+        meEntry = p.myEntry;
+      }
+      ranks[c] = p.allRanked.find((r) => r.playerId === targetId)?.rank ?? null;
+    }
+
+    if (!playerEntry) {
+      res.status(404).json({ error: 'Student ranking record not found.' });
+      return;
+    }
+
+    const daily = buildDailyActivitySeries(storeState, targetId);
+    const attempts = (storeState.leaderboardAttempts || [])
+      .filter((a) => a.playerId === targetId)
+      .slice(0, 15)
+      .map((a) => ({
+        id: a.id,
+        playerId: a.playerId,
+        displayName: a.displayName,
+        avatarColor: a.avatarColor,
+        testTitle: a.testTitle,
+        source: a.source,
+        mode: a.mode,
+        total: a.total,
+        correct: a.correct,
+        wrong: a.wrong,
+        score: a.score,
+        maxScore: a.maxScore,
+        accuracy: a.accuracy,
+        durationSec: a.durationSec,
+        submittedAt: a.submittedAt,
+      }));
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      player: playerEntry,
+      ranks,
+      totalStudents,
+      me: meEntry,
+      daily,
+      attempts,
+      generatedAt: new Date().toISOString(),
+    });
+  });
+
+  // Admin: inspect or remove leaderboard profiles
+  app.get('/api/admin/leaderboard', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    const proj = computeLeaderboardProjection(storeState, {
+      category: 'overall',
+      period: 'all',
+      search: '',
+      callerPlayerId: '',
+      limit: 500,
+    });
+    res.json({
+      ok: true,
+      entries: proj.entries,
+      summary: proj.summary,
+      totalAttemptsStored: (storeState.leaderboardAttempts || []).length,
+    });
+  });
+
+  app.delete('/api/admin/leaderboard/:playerId', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const playerId = sanitizeId(req.params.playerId, 128);
+    if (!playerId) {
+      res.status(400).json({ error: 'Invalid player ID.' });
+      return;
+    }
+    let removed = false;
+    await withTransaction((draft) => {
+      if (draft.leaderboardProfiles && draft.leaderboardProfiles[playerId]) {
+        delete draft.leaderboardProfiles[playerId];
+        removed = true;
+      }
+      if (Array.isArray(draft.leaderboardAttempts)) {
+        draft.leaderboardAttempts = draft.leaderboardAttempts.filter((a) => a.playerId !== playerId);
+      }
+      if (removed) {
+        addAuditLog(draft, 'LEADERBOARD_PROFILE_REMOVED', req.adminUser?.email || 'admin', playerId, 'Removed student from leaderboard');
+      }
+    });
+    if (removed) scheduleLeaderboardBroadcast();
+    res.json({ ok: true, removed });
+  });
 
   app.get('/api/portal/books', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (_req, res) => {
     try {
@@ -4377,10 +9811,22 @@ export async function createApp() {
         }));
 
       const hiddenSet = new Set(storeState.siteSettings.hiddenBookIds || []);
-      const combinedBooks = [...customBooks, ...upstreamBooks].filter((book) => {
-        const bid = typeof book.id === 'string' ? book.id : '';
-        return bid && !hiddenSet.has(bid);
-      });
+      const metaOverrides = storeState.categorySettings?.bookMetaOverrides || {};
+      const combinedBooks = [...customBooks, ...upstreamBooks]
+        .filter((book) => {
+          const bid = typeof book.id === 'string' ? book.id : '';
+          return bid && !hiddenSet.has(bid);
+        })
+        .map((book) => {
+          const bid = typeof book.id === 'string' ? book.id : '';
+          const ov = metaOverrides[bid];
+          if (!ov) return book;
+          return {
+            ...book,
+            ...(ov.thumbnailUrl ? { coverImageUrl: ov.thumbnailUrl, thumbnailUrl: ov.thumbnailUrl } : {}),
+            ...(ov.logoUrl ? { logoUrl: ov.logoUrl } : {}),
+          };
+        });
 
       if (combinedBooks.length === 0 && upstreamBooks.length === 0 && customBooks.length === 0) {
         res.status(502).json({ error: 'Failed to load book catalog from upstream services.' });
@@ -4562,6 +10008,73 @@ export async function createApp() {
         return;
       }
 
+      if (bookId.startsWith(BOE_BOOK_PREFIX)) {
+        const allTests = await fetchBoeIndex();
+        const matching = allTests.filter((t) => t.bookId === bookId);
+        if (matching.length === 0) {
+          res.status(404).json({ error: 'Mock test series not found.' });
+          return;
+        }
+        const chapters = matching.map((t, idx) => {
+          const cachedTest = getCachedPortal<BoeParsedChapter>(
+            `boe_test_${t.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`
+          );
+          return {
+            chapterId: t.id,
+            chapterName: { en: t.title, hi: t.title },
+            questionsCount: cachedTest ? cachedTest.publicQuestions.length : 0,
+            globalStart: idx + 1,
+          };
+        });
+        const result = {
+          ok: true,
+          book: {
+            bookId,
+            bookName: matching[0].bookTitle,
+            subject: matching[0].category === 'Current Affairs' ? 'Current Affairs' : 'Full Mock Tests',
+            totalQuestions: chapters.reduce((s, c) => s + c.questionsCount, 0),
+            autoTranslate: false,
+            chapters,
+          },
+        };
+        setCachedPortal(cacheKey, result, 10 * 60_000);
+        res.json(result);
+        return;
+      }
+
+      if (bookId.startsWith(TB_BOOK_PREFIX)) {
+        const allTopics = await fetchTestbookIndex();
+        const matching = allTopics.filter((t) => t.bookId === bookId);
+        if (matching.length === 0) {
+          res.status(404).json({ error: 'Topic mock series not found.' });
+          return;
+        }
+        const chapters = matching.map((t, idx) => {
+          const safeTopicId = t.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+          const cachedTopic = getCachedPortal<BoeParsedChapter>(`tb_topic_${safeTopicId}`);
+          return {
+            chapterId: t.id,
+            chapterName: { en: t.title, hi: t.title },
+            questionsCount: cachedTopic ? cachedTopic.publicQuestions.length : 0,
+            globalStart: idx + 1,
+          };
+        });
+        const result = {
+          ok: true,
+          book: {
+            bookId,
+            bookName: matching[0].bookTitle,
+            subject: matching[0].subjectGroup,
+            totalQuestions: chapters.reduce((s, c) => s + c.questionsCount, 0),
+            autoTranslate: false,
+            chapters,
+          },
+        };
+        setCachedPortal(cacheKey, result, 10 * 60_000);
+        res.json(result);
+        return;
+      }
+
       const upstream = await fetch(`${UPSTREAM_BOOK_ORIGIN}/api/books/${encodeURIComponent(bookId)}`, {
         headers: { Accept: 'application/json' },
         redirect: 'error',
@@ -4579,7 +10092,7 @@ export async function createApp() {
     }
   });
 
-  app.get('/api/portal/books/:bookId/html-mock', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+  app.get('/api/portal/books/:bookId/html-mock', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
     const bookId = sanitizeId(req.params.bookId);
     if (!bookId || !bookId.startsWith(CUSTOM_BOOK_PREFIX)) {
       res.status(400).json({ error: 'Valid custom HTML mock bookId is required.' });
@@ -4602,7 +10115,7 @@ export async function createApp() {
     });
   });
 
-  app.get('/api/portal/books/:bookId/questions', publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
+  app.get('/api/portal/books/:bookId/questions', contentScrapeLimiter, publicApiLimiter, verifyAppCheckMiddleware, requireActivatedDevice, async (req, res) => {
     const bookId = sanitizeId(req.params.bookId);
     if (!bookId) {
       res.status(400).json({ error: 'Invalid bookId' });
@@ -4617,6 +10130,8 @@ export async function createApp() {
       Boolean(chapterId) &&
       (bookId.startsWith(SPIDY_BOOK_PREFIX) ||
         bookId.startsWith(ANKIT_BOOK_PREFIX) ||
+        bookId.startsWith(BOE_BOOK_PREFIX) ||
+        bookId.startsWith(TB_BOOK_PREFIX) ||
         bookId.startsWith(CUSTOM_BOOK_PREFIX));
     const maxLimit = isSingleMockFullLaunch || bookId.startsWith(CUSTOM_BOOK_PREFIX) ? 500 : 50;
     const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
@@ -4752,6 +10267,58 @@ export async function createApp() {
           ok: true,
           questions: quizData.publicQuestions.slice(offset, offset + limit),
           total: quizData.publicQuestions.length,
+        };
+        setCachedPortal(cacheKey, result, 5 * 60_000);
+        res.json(result);
+        return;
+      }
+
+      if (bookId.startsWith(BOE_BOOK_PREFIX)) {
+        const allTests = await fetchBoeIndex();
+        const matching = allTests.filter((t) => t.bookId === bookId);
+        if (matching.length === 0) {
+          res.status(404).json({ error: 'Mock test series not found.' });
+          return;
+        }
+        const targetTest = chapterId ? matching.find((t) => t.id === chapterId) : matching[0];
+        if (!targetTest) {
+          res.status(404).json({ error: 'Mock test not found in selected series.' });
+          return;
+        }
+        const testData = await fetchBoeTestChapter(targetTest);
+        const result = {
+          ok: true,
+          questions: testData.publicQuestions.slice(offset, offset + limit),
+          total: testData.publicQuestions.length,
+          durationMinutes: testData.durationMinutes,
+          marksPerQuestion: testData.marksPerQuestion,
+          negativeMark: testData.negativeMark,
+        };
+        setCachedPortal(cacheKey, result, 5 * 60_000);
+        res.json(result);
+        return;
+      }
+
+      if (bookId.startsWith(TB_BOOK_PREFIX)) {
+        const allTopics = await fetchTestbookIndex();
+        const matching = allTopics.filter((t) => t.bookId === bookId);
+        if (matching.length === 0) {
+          res.status(404).json({ error: 'Topic mock series not found.' });
+          return;
+        }
+        const targetTopic = chapterId ? matching.find((t) => t.id === chapterId) : matching[0];
+        if (!targetTopic) {
+          res.status(404).json({ error: 'Topic quiz not found in selected series.' });
+          return;
+        }
+        const topicData = await fetchTestbookChapter(targetTopic);
+        const result = {
+          ok: true,
+          questions: topicData.publicQuestions.slice(offset, offset + limit),
+          total: topicData.publicQuestions.length,
+          durationMinutes: topicData.durationMinutes,
+          marksPerQuestion: topicData.marksPerQuestion,
+          negativeMark: topicData.negativeMark,
         };
         setCachedPortal(cacheKey, result, 5 * 60_000);
         res.json(result);
@@ -4908,6 +10475,70 @@ export async function createApp() {
         for (const qd of loadedQuizzes) {
           for (const qid of questionIds) {
             if (qd.answerKey[qid]) key[qid] = qd.answerKey[qid];
+          }
+        }
+        res.json({ ok: true, key });
+        return;
+      }
+
+      if (bookId.startsWith(BOE_BOOK_PREFIX)) {
+        const allTests = await fetchBoeIndex();
+        const matching = allTests.filter((t) => t.bookId === bookId);
+        if (matching.length === 0) {
+          res.status(404).json({ error: 'Mock test series not found.' });
+          return;
+        }
+        const bySlug = new Map<string, BoeTestMeta>();
+        for (const t of matching) {
+          bySlug.set(t.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80), t);
+        }
+        const neededTests = new Map<string, BoeTestMeta>();
+        for (const qid of questionIds) {
+          const sepIdx = qid.indexOf('__q_');
+          if (sepIdx <= 0) continue;
+          const slug = qid.slice(0, sepIdx);
+          const meta = bySlug.get(slug);
+          if (meta) neededTests.set(meta.id, meta);
+        }
+        const loadedTests = await Promise.all(
+          Array.from(neededTests.values()).slice(0, 10).map((t) => fetchBoeTestChapter(t))
+        );
+        const key: Record<string, PortalAnswerEntry> = {};
+        for (const td of loadedTests) {
+          for (const qid of questionIds) {
+            if (td.answerKey[qid]) key[qid] = td.answerKey[qid];
+          }
+        }
+        res.json({ ok: true, key });
+        return;
+      }
+
+      if (bookId.startsWith(TB_BOOK_PREFIX)) {
+        const allTopics = await fetchTestbookIndex();
+        const matching = allTopics.filter((t) => t.bookId === bookId);
+        if (matching.length === 0) {
+          res.status(404).json({ error: 'Topic mock series not found.' });
+          return;
+        }
+        const bySlug = new Map<string, TbTopicMeta>();
+        for (const t of matching) {
+          bySlug.set(t.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64), t);
+        }
+        const neededTopics = new Map<string, TbTopicMeta>();
+        for (const qid of questionIds) {
+          const sepIdx = qid.indexOf('__q_');
+          if (sepIdx <= 0) continue;
+          const slug = qid.slice(0, sepIdx);
+          const meta = bySlug.get(slug);
+          if (meta) neededTopics.set(meta.id, meta);
+        }
+        const loadedTopics = await Promise.all(
+          Array.from(neededTopics.values()).slice(0, 10).map((t) => fetchTestbookChapter(t))
+        );
+        const key: Record<string, PortalAnswerEntry> = {};
+        for (const td of loadedTopics) {
+          for (const qid of questionIds) {
+            if (td.answerKey[qid]) key[qid] = td.answerKey[qid];
           }
         }
         res.json({ ok: true, key });
@@ -5135,6 +10766,38 @@ export async function createApp() {
             ownerRole: typeof s.ownerRole === 'string' ? s.ownerRole.slice(0, 80) : draft.siteSettings.ownerRole,
             ownerBio: typeof s.ownerBio === 'string' ? s.ownerBio.slice(0, 240) : draft.siteSettings.ownerBio,
             ownerPhotoUrl: sanitizeAssetUrl(s.ownerPhotoUrl, draft.siteSettings.ownerPhotoUrl, true),
+            adsenseEnabled:
+              typeof s.adsenseEnabled === 'boolean'
+                ? s.adsenseEnabled
+                : draft.siteSettings.adsenseEnabled !== false,
+            adsenseClientId: sanitizeAdClientId(
+              s.adsenseClientId,
+              draft.siteSettings.adsenseClientId || DEFAULT_AD_CLIENT_ID
+            ),
+            adsAutoAdsEnabled:
+              typeof s.adsAutoAdsEnabled === 'boolean'
+                ? s.adsAutoAdsEnabled
+                : draft.siteSettings.adsAutoAdsEnabled !== false,
+            adsTestMode:
+              typeof s.adsTestMode === 'boolean'
+                ? s.adsTestMode
+                : Boolean(draft.siteSettings.adsTestMode),
+            adsHideDuringMock:
+              typeof s.adsHideDuringMock === 'boolean'
+                ? s.adsHideDuringMock
+                : draft.siteSettings.adsHideDuringMock !== false,
+            adsHideInAdmin:
+              typeof s.adsHideInAdmin === 'boolean'
+                ? s.adsHideInAdmin
+                : draft.siteSettings.adsHideInAdmin !== false,
+            adsTxtContent: sanitizeAdsTxt(
+              s.adsTxtContent,
+              draft.siteSettings.adsTxtContent || ''
+            ),
+            adsPlacements: sanitizeAdPlacements(
+              s.adsPlacements,
+              draft.siteSettings.adsPlacements || DEFAULT_AD_PLACEMENTS
+            ),
             updatedAt: new Date().toISOString(),
           };
         }
@@ -5206,6 +10869,11 @@ export async function createApp() {
         );
       });
 
+      lastKeyFirestoreUpdatedMs = Date.now();
+      lastFirestoreHydrateAt = Date.now();
+      firestoreMissingDocCache.delete('siteSettings/main');
+      firestoreMissingDocCache.delete('keySettings/main');
+
       broadcastVisitorEvent('config_updated', {
         updatedAt: storeState.siteSettings.updatedAt,
         websiteOpen: storeState.siteSettings.websiteOpen,
@@ -5218,36 +10886,56 @@ export async function createApp() {
     });
 
   app.post('/api/admin/arolinks/credentials', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
-    const check = assertAllowedKeys(req.body, ['apiUrl', 'apiToken']);
+    const check = assertAllowedKeys(req.body, ['apiUrl', 'apiToken', 'autoRestore']);
     if (!check.ok) {
       res.status(400).json({ error: check.error });
       return;
     }
-    const rawUrl = typeof check.obj.apiUrl === 'string' ? check.obj.apiUrl.trim() : '';
-    const rawToken = typeof check.obj.apiToken === 'string' ? check.obj.apiToken.trim() : '';
+    const rawUrl = normalizeAroLinksUrl(check.obj.apiUrl);
+    const rawToken = normalizeAroLinksSecret(check.obj.apiToken);
+    const isAutoRestore = check.obj.autoRestore === true;
 
     const urlCheck = await validateOutboundDestination(rawUrl);
     if (!rawUrl || !urlCheck.ok) {
       securityLog('WARN', 'SSRF_CREDENTIAL_REJECTED', { ip: getClientIp(req), uid: req.adminUser?.uid });
-      res.status(400).json({ error: 'Valid public HTTPS AroLinks API URL is required.' });
+      res.status(400).json({
+        error: urlCheck.ok
+          ? 'Valid public HTTPS AroLinks API URL is required.'
+          : urlCheck.reason,
+      });
       return;
     }
 
     await withTransaction((draft) => {
+      const nextToken = rawToken || normalizeAroLinksSecret(draft.arolinksConfig.apiToken);
       draft.arolinksConfig = {
-        apiUrl: rawUrl.slice(0, 500),
-        apiToken: rawToken ? rawToken.slice(0, 500) : draft.arolinksConfig.apiToken,
+        apiUrl: rawUrl,
+        apiToken: nextToken,
       };
-      addAuditLog(
-        draft,
-        'AROLINKS_CREDENTIALS_UPDATED',
-        req.adminUser?.email || 'admin',
-        'arolinksConfig',
-        'Updated AroLinks API URL and Token on server'
-      );
+      if (nextToken) {
+        arolinksTokenDecryptFailed = false;
+      }
+      if (!isAutoRestore) {
+        addAuditLog(
+          draft,
+          'AROLINKS_CREDENTIALS_UPDATED',
+          req.adminUser?.email || 'admin',
+          'arolinksConfig',
+          'Updated AroLinks API URL and Token on server'
+        );
+      }
     });
 
     const { apiUrl, apiToken } = getEffectiveAroLinksCredentials();
+    const nextIntegration = getAroLinksIntegrationStatus();
+    broadcastVisitorEvent('config_updated', {
+      siteSettings: storeState.siteSettings,
+      keySettings: storeState.keySettings,
+      categorySettings: storeState.categorySettings || defaultCategorySettings(),
+      integration: {
+        arolinksApiConfigured: nextIntegration.arolinksApiConfigured,
+      },
+    });
     res.json({
       ok: true,
       arolinksCredentials: {
@@ -5255,8 +10943,102 @@ export async function createApp() {
         hasToken: Boolean(apiToken),
         tokenPreview: apiToken ? `${'•'.repeat(Math.max(4, Math.min(12, apiToken.length - 4)))}${apiToken.slice(-4)}` : '',
       },
-      integration: getAroLinksIntegrationStatus(),
+      integration: nextIntegration,
     });
+  });
+
+  app.get('/api/admin/categories', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (_req, res) => {
+    await hydrateStoreFromPublicFirestore(false).catch(() => undefined);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      categorySettings: storeState.categorySettings || defaultCategorySettings(),
+    });
+  });
+
+  app.post('/api/admin/categories', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const clean = sanitizeCategorySettings({
+      ...(req.body && typeof req.body === 'object' ? req.body : {}),
+      updatedAt: new Date().toISOString(),
+    });
+    await withTransaction((draft) => {
+      draft.categorySettings = clean;
+      addAuditLog(
+        draft,
+        'CATEGORIES_UPDATED',
+        req.adminUser?.email || 'admin',
+        'categorySettings',
+        `Saved ${clean.categories.length} exam categories and ${Object.keys(clean.bookMetaOverrides).length} book media overrides`
+      );
+    });
+    broadcastVisitorEvent('config_updated', {
+      siteSettings: storeState.siteSettings,
+      keySettings: storeState.keySettings,
+      categorySettings: clean,
+    });
+    broadcastVisitorEvent('books_updated', { updatedAt: clean.updatedAt });
+    res.json({
+      ok: true,
+      categorySettings: clean,
+    });
+  });
+
+  app.get('/api/public/external-links', publicApiLimiter, verifyAppCheckMiddleware, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const links = (storeState.externalMockLinks || [])
+      .filter((l) => l.enabled)
+      .sort((a, b) => a.layoutOrder - b.layoutOrder);
+    res.json({ ok: true, links });
+  });
+
+  app.get('/api/admin/external-links', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const links = [...(storeState.externalMockLinks || [])].sort((a, b) => a.layoutOrder - b.layoutOrder);
+    res.json({ ok: true, links });
+  });
+
+  app.post('/api/admin/external-links', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const rawLinks = Array.isArray((req.body as { links?: unknown })?.links)
+      ? (req.body as { links: unknown[] }).links
+      : [];
+    const nowIso = new Date().toISOString();
+    const cleaned = sanitizeExternalMockLinks(
+      rawLinks.map((item, idx) => ({
+        ...(item && typeof item === 'object' ? (item as Record<string, unknown>) : {}),
+        layoutOrder: idx,
+        updatedAt: nowIso,
+      }))
+    );
+    await withTransaction((draft) => {
+      draft.externalMockLinks = cleaned;
+      draft.externalMockLinksCustomized = true;
+      addAuditLog(
+        draft,
+        'EXTERNAL_LINKS_UPDATED',
+        req.adminUser?.email || 'admin',
+        'externalMockLinks',
+        `Saved ${cleaned.length} external free mock test links`
+      );
+    });
+    broadcastVisitorEvent('external_links_updated', { count: cleaned.length, updatedAt: nowIso });
+    res.json({ ok: true, links: cleaned });
+  });
+
+  app.delete('/api/admin/external-links/:id', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const targetId = String(req.params.id || '').trim();
+    await withTransaction((draft) => {
+      draft.externalMockLinks = (draft.externalMockLinks || []).filter((l) => l.id !== targetId);
+      draft.externalMockLinksCustomized = true;
+      addAuditLog(
+        draft,
+        'EXTERNAL_LINK_DELETED',
+        req.adminUser?.email || 'admin',
+        targetId,
+        'Deleted external free mock test link'
+      );
+    });
+    broadcastVisitorEvent('external_links_updated', { deletedId: targetId, updatedAt: new Date().toISOString() });
+    res.json({ ok: true });
   });
 
   app.get('/api/admin/overview', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
@@ -5846,7 +11628,127 @@ export async function createApp() {
   // -------------------------------------------------------------------------
 
   app.get('/api/admin/live-visitors', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
-    res.json({ ok: true, visitors: getLiveVisitorsSnapshot(), liveBroadcast: storeState.liveBroadcast });
+    const visitors = getLiveVisitorsSnapshot();
+    const ts = ensureTrafficStats();
+    res.json({
+      ok: true,
+      visitors,
+      onlineCount: visitors.length,
+      totalVisits: ts.totalVisits,
+      peakOnline: ts.peakOnline,
+      liveBroadcast: storeState.liveBroadcast,
+    });
+  });
+
+  app.get('/api/admin/analytics', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    const ts = ensureTrafficStats();
+    const liveVisitors = getLiveVisitorsSnapshot();
+    const activeConnections = liveVisitorClients.size;
+    const onlineNow = liveVisitors.length;
+    updateOnlinePeaksAndCounts(onlineNow);
+
+    const onlineByView = { portal: 0, verify_step: 0, admin: 0, other: 0 };
+    const onlineByAccess = { key: 0, free_access: 0, bypassed: 0, locked: 0 };
+    for (const v of liveVisitors) {
+      if (v.view === 'portal') onlineByView.portal += 1;
+      else if (v.view === 'verify_step') onlineByView.verify_step += 1;
+      else if (v.view === 'admin') onlineByView.admin += 1;
+      else onlineByView.other += 1;
+      onlineByAccess[v.accessType] = (onlineByAccess[v.accessType] || 0) + 1;
+    }
+
+    const nowMs = Date.now();
+    const todayDate = getIstDateKey(nowMs);
+    const yesterdayDate = getIstDateKey(nowMs - 86_400_000);
+    const todayBucket = ts.dailyBuckets[todayDate] || { visits: 0, uniqueCount: ts.todayUniqueDeviceIds.length, peakOnline: 0 };
+    const yesterdayBucket = ts.dailyBuckets[yesterdayDate] || { visits: 0, uniqueCount: 0, peakOnline: 0 };
+
+    const dailySeries = [];
+    let last7DaysVisits = 0;
+    let last30DaysVisits = 0;
+    for (let i = 29; i >= 0; i--) {
+      const dk = getIstDateKey(nowMs - i * 86_400_000);
+      const b = ts.dailyBuckets[dk] || { visits: 0, uniqueCount: 0, peakOnline: 0 };
+      last30DaysVisits += b.visits;
+      if (i < 7) last7DaysVisits += b.visits;
+      if (i < 14) {
+        const dt = new Date(`${dk}T00:00:00Z`);
+        const label = dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'UTC' });
+        dailySeries.push({
+          date: dk,
+          label,
+          visits: b.visits,
+          uniqueCount: b.uniqueCount,
+          peakOnline: b.peakOnline,
+        });
+      }
+    }
+
+    const hourlySeries = [];
+    for (let h = 0; h < 24; h++) {
+      const hk = String(h).padStart(2, '0');
+      const h12 = h === 0 ? '12a' : h < 12 ? `${h}a` : h === 12 ? '12p' : `${h - 12}p`;
+      hourlySeries.push({
+        hour: hk,
+        label: h12,
+        visits: ts.hourlyToday[hk] || 0,
+      });
+    }
+
+    const growthPct =
+      yesterdayBucket.visits > 0
+        ? Math.round(((todayBucket.visits - yesterdayBucket.visits) / yesterdayBucket.visits) * 100)
+        : todayBucket.visits > 0
+          ? 100
+          : 0;
+
+    // Live-adjusted duration for recent visits
+    const recentVisits = ts.recentVisits.map((v) => {
+      const isOnlineNow = liveVisitors.some((lv) => sameId(lv.deviceId, v.deviceId));
+      const computedDur = isOnlineNow
+        ? Math.max(v.durationSec, Math.round((nowMs - Date.parse(v.startedAt)) / 1000))
+        : v.durationSec;
+      return { ...v, durationSec: Math.max(0, computedDur) };
+    });
+
+    const durSamples = recentVisits.filter((v) => v.durationSec > 0);
+    const avgSessionSeconds =
+      durSamples.length > 0
+        ? Math.round(durSamples.reduce((s, v) => s + v.durationSec, 0) / durSamples.length)
+        : 0;
+
+    const returningCount = recentVisits.filter((v) => v.isReturning).length;
+    const returningRatePct =
+      recentVisits.length > 0 ? Math.round((returningCount / recentVisits.length) * 100) : 0;
+
+    res.json({
+      ok: true,
+      onlineNow,
+      activeConnections,
+      onlineByView,
+      onlineByAccess,
+      totalVisits: ts.totalVisits,
+      totalUniqueVisitors: ts.totalUniqueVisitors,
+      todayDate,
+      todayVisits: todayBucket.visits,
+      todayUnique: Math.max(todayBucket.uniqueCount, ts.todayUniqueDeviceIds.length),
+      yesterdayVisits: yesterdayBucket.visits,
+      growthPct,
+      last7DaysVisits,
+      last30DaysVisits,
+      peakOnline: ts.peakOnline,
+      peakOnlineAt: ts.peakOnlineAt,
+      avgSessionSeconds,
+      returningRatePct,
+      dailySeries,
+      hourlySeries,
+      deviceBreakdown: ts.deviceBreakdown,
+      browserBreakdown: ts.browserBreakdown,
+      osBreakdown: ts.osBreakdown,
+      liveVisitors,
+      recentVisits,
+      generatedAt: new Date(nowMs).toISOString(),
+    });
   });
 
   app.post('/api/admin/broadcast', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
@@ -5891,6 +11793,9 @@ export async function createApp() {
       );
     });
 
+    lastFirestoreHydrateAt = Date.now();
+    firestoreMissingDocCache.delete('portalBroadcasts/latest');
+
     broadcastVisitorEvent('admin_broadcast', { ...broadcastState }, targetDeviceId);
     if (targetDeviceId === '*') {
       broadcastVisitorEvent('config_updated', {
@@ -5903,6 +11808,569 @@ export async function createApp() {
     }
 
     res.json({ ok: true, liveBroadcast: broadcastState, siteSettings: storeState.siteSettings });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Advanced Announcements & Voice Messages (Public + Admin + Audio Streaming)
+  // ---------------------------------------------------------------------------
+  app.get('/api/audio/:audioId', publicApiLimiter, async (req, res) => {
+    const audioId = sanitizeId(req.params.audioId, 128);
+    if (!audioId) {
+      res.status(400).json({ error: 'Invalid audio ID.' });
+      return;
+    }
+    const resolvedDir = path.resolve(AUDIO_DIR);
+    let foundPath: string | null = null;
+    let foundExt = '';
+    for (const ext of ['mp3', 'wav', 'ogg', 'webm', 'm4a']) {
+      const candidate = path.resolve(resolvedDir, `${audioId}.${ext}`);
+      if (candidate.startsWith(resolvedDir + path.sep) && fs.existsSync(candidate)) {
+        foundPath = candidate;
+        foundExt = ext;
+        break;
+      }
+    }
+
+    // Fallback: hydrate missing audio file from Cloud Firestore chunked publicAudio store
+    if (!foundPath && firebaseProjectId) {
+      const meta = await fetchPublicFirestoreDoc('publicAudio', audioId).catch(() => null);
+      if (meta) {
+        const metaExt = typeof meta.ext === 'string' ? meta.ext.trim().toLowerCase() : '';
+        const totalChunks = typeof meta.totalChunks === 'number' ? Math.floor(meta.totalChunks) : 0;
+        if (
+          ['mp3', 'wav', 'ogg', 'webm', 'm4a'].includes(metaExt) &&
+          totalChunks >= 1 &&
+          totalChunks <= 20
+        ) {
+          const chunkParts: string[] = [];
+          let failed = false;
+          for (let i = 0; i < totalChunks; i++) {
+            const chunkDoc = await fetchPublicFirestoreDoc(`publicAudio/${audioId}/chunks`, String(i), true).catch(() => null);
+            const dataBase64 = typeof chunkDoc?.dataBase64 === 'string' ? chunkDoc.dataBase64 : '';
+            if (!dataBase64) {
+              failed = true;
+              break;
+            }
+            chunkParts.push(dataBase64);
+          }
+          if (!failed && chunkParts.length === totalChunks) {
+            const buf = Buffer.from(chunkParts.join(''), 'base64');
+            if (buf.length > 0 && buf.length <= 8 * 1024 * 1024 && verifyAudioMagicBytes(buf, metaExt)) {
+              try {
+                if (!fs.existsSync(resolvedDir)) {
+                  fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+                }
+                const targetPath = path.resolve(resolvedDir, `${audioId}.${metaExt}`);
+                if (targetPath.startsWith(resolvedDir + path.sep)) {
+                  fs.writeFileSync(targetPath, buf, { mode: 0o600 });
+                  foundPath = targetPath;
+                  foundExt = metaExt;
+                }
+              } catch {
+                // fall through to 404
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!foundPath) {
+      res.status(404).json({ error: 'Audio file not found.' });
+      return;
+    }
+    const stat = fs.statSync(foundPath);
+    const total = stat.size;
+    const mime = audioMimeForExt(foundExt);
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(total - 1, Number.parseInt(match[2], 10)) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(foundPath, { start, end }).pipe(res);
+      return;
+    }
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(foundPath).pipe(res);
+  });
+
+  app.get('/api/public/announcements', publicApiLimiter, (req, res) => {
+    const deviceId = sanitizeId(req.query.deviceId) || '';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      announcements: getActivePublicAnnouncements(deviceId),
+    });
+  });
+
+  app.post('/api/public/announcements/:id/like', publicApiLimiter, async (req, res) => {
+    const id = sanitizeId(req.params.id, 80);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid announcement ID.' });
+      return;
+    }
+    const rawDid =
+      req.body && typeof req.body === 'object' && typeof (req.body as Record<string, unknown>).deviceId === 'string'
+        ? sanitizeId((req.body as Record<string, unknown>).deviceId, 80)
+        : '';
+    const deviceKey = rawDid || `anon_${getClientIp(req)}`;
+    let updated: AnnouncementRecord | null = null;
+    let likedByMe = false;
+
+    await withTransaction((draft) => {
+      if (!Array.isArray(draft.announcements)) draft.announcements = [];
+      const found = draft.announcements.find((a) => a.id === id);
+      if (!found || !found.active || isAnnouncementExpired(found)) return;
+      if (!Array.isArray(found.likedDeviceIds)) found.likedDeviceIds = [];
+      const idx = found.likedDeviceIds.findIndex((d) => d.trim().toLowerCase() === deviceKey.toLowerCase());
+      if (idx >= 0) {
+        found.likedDeviceIds.splice(idx, 1);
+        found.likesCount = Math.max(0, (found.likesCount || 0) - 1);
+        likedByMe = false;
+      } else {
+        found.likedDeviceIds.push(deviceKey);
+        if (found.likedDeviceIds.length > 10000) found.likedDeviceIds.shift();
+        found.likesCount = Math.max(0, (found.likesCount || 0) + 1);
+        likedByMe = true;
+      }
+      updated = { ...found };
+    });
+
+    if (!updated) {
+      res.status(404).json({ error: 'Announcement not found or inactive.' });
+      return;
+    }
+    const finalRec = updated as AnnouncementRecord;
+    broadcastVisitorEvent('announcement_stats', {
+      id: finalRec.id,
+      likesCount: finalRec.likesCount,
+      viewsCount: finalRec.viewsCount,
+      audioPlaysCount: finalRec.audioPlaysCount,
+    });
+    res.json({
+      ok: true,
+      id: finalRec.id,
+      likesCount: finalRec.likesCount,
+      likedByMe,
+    });
+  });
+
+  app.post('/api/public/announcements/:id/engage', publicApiLimiter, async (req, res) => {
+    const id = sanitizeId(req.params.id, 80);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid announcement ID.' });
+      return;
+    }
+    const action =
+      req.body && typeof req.body === 'object' && (req.body as Record<string, unknown>).action === 'audio_play'
+        ? 'audio_play'
+        : 'view';
+    let updated: AnnouncementRecord | null = null;
+    await withTransaction((draft) => {
+      if (!Array.isArray(draft.announcements)) draft.announcements = [];
+      const found = draft.announcements.find((a) => a.id === id);
+      if (!found || !found.active) return;
+      if (action === 'audio_play') {
+        found.audioPlaysCount = Math.max(0, (found.audioPlaysCount || 0) + 1);
+      } else {
+        found.viewsCount = Math.max(0, (found.viewsCount || 0) + 1);
+      }
+      updated = { ...found };
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    const finalRec = updated as AnnouncementRecord;
+    broadcastVisitorEvent('announcement_stats', {
+      id: finalRec.id,
+      likesCount: finalRec.likesCount,
+      viewsCount: finalRec.viewsCount,
+      audioPlaysCount: finalRec.audioPlaysCount,
+    });
+    res.json({
+      ok: true,
+      id: finalRec.id,
+      likesCount: finalRec.likesCount,
+      viewsCount: finalRec.viewsCount,
+      audioPlaysCount: finalRec.audioPlaysCount,
+    });
+  });
+
+  app.post('/api/admin/upload-audio', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const check = assertAllowedKeys(req.body, ['dataUrl', 'fileName', 'durationSec']);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    const dataUrl = typeof check.obj.dataUrl === 'string' ? check.obj.dataUrl.trim() : '';
+    const rawFileName = typeof check.obj.fileName === 'string' ? check.obj.fileName.trim().slice(0, 120) : 'voice-message';
+    const durationSec = Math.max(0, Math.min(3600, Math.floor(Number(check.obj.durationSec) || 0)));
+
+    const match = /^data:audio\/(mpeg|mp3|wav|x-wav|wave|ogg|webm|mp4|x-m4a|m4a|aac)(?:;codecs=[a-zA-Z0-9.,_-]+)?;base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ error: 'Invalid audio format. Supported: MP3, WAV, OGG, M4A, WebM.' });
+      return;
+    }
+    const rawSubtype = match[1].toLowerCase();
+    const ext =
+      rawSubtype === 'mpeg' || rawSubtype === 'mp3'
+        ? 'mp3'
+        : rawSubtype === 'wav' || rawSubtype === 'x-wav' || rawSubtype === 'wave'
+          ? 'wav'
+          : rawSubtype === 'ogg'
+            ? 'ogg'
+            : rawSubtype === 'webm'
+              ? 'webm'
+              : 'm4a';
+    const cleanBase64 = match[2].replace(/\s+/g, '');
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length === 0 || buffer.length > 8 * 1024 * 1024) {
+      res.status(400).json({ error: 'Audio size must be under 8 MB.' });
+      return;
+    }
+    if (!verifyAudioMagicBytes(buffer, ext)) {
+      res.status(400).json({ error: 'Uploaded audio file signature does not match declared format.' });
+      return;
+    }
+    if (!fs.existsSync(AUDIO_DIR)) {
+      fs.mkdirSync(AUDIO_DIR, { recursive: true, mode: 0o700 });
+    }
+    const audioId = `aud_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+    const resolvedDir = path.resolve(AUDIO_DIR);
+    const filePath = path.resolve(resolvedDir, `${audioId}.${ext}`);
+    if (!filePath.startsWith(resolvedDir + path.sep)) {
+      res.status(400).json({ error: 'Invalid destination path.' });
+      return;
+    }
+    fs.writeFileSync(filePath, buffer, { mode: 0o600 });
+    const mimeType = audioMimeForExt(ext);
+    const url = `/api/audio/${audioId}`;
+    await withTransaction((draft) => {
+      addAuditLog(draft, 'AUDIO_UPLOADED', req.adminUser?.email || 'admin', audioId, `Uploaded voice announcement (${rawFileName}, ${Math.round(buffer.length / 1024)} KB)`);
+    });
+    res.json({
+      ok: true,
+      url,
+      mimeType,
+      sizeBytes: buffer.length,
+      fileName: rawFileName.replace(/[^\w.\-\s()]/g, '').slice(0, 80) || `voice.${ext}`,
+      durationSec,
+    });
+  });
+
+  app.get('/api/admin/announcements', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    const list = Array.isArray(storeState.announcements) ? storeState.announcements : [];
+    const sorted = sortAnnouncements(list).map((a) => toAdminAnnouncement(a));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, announcements: sorted });
+  });
+
+  app.post('/api/admin/announcements', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const b = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const title = typeof b.title === 'string' ? b.title.trim().slice(0, 140) : '';
+    const message = typeof b.message === 'string' ? b.message.trim().slice(0, 2000) : '';
+    const audioUrlRaw = typeof b.audioUrl === 'string' ? b.audioUrl.trim() : '';
+    const imageUrlRaw = typeof b.imageUrl === 'string' ? b.imageUrl.trim() : '';
+    const ctaUrlRaw = typeof b.ctaUrl === 'string' ? b.ctaUrl.trim() : '';
+
+    if (!title && !message && !audioUrlRaw) {
+      res.status(400).json({ error: 'Please add a title, message, or voice audio.' });
+      return;
+    }
+    if (audioUrlRaw && !isSafeStoredUrl(audioUrlRaw, true)) {
+      res.status(400).json({ error: 'Invalid audio URL.' });
+      return;
+    }
+    if (imageUrlRaw && !isSafeStoredUrl(imageUrlRaw, true)) {
+      res.status(400).json({ error: 'Invalid image URL.' });
+      return;
+    }
+    if (ctaUrlRaw && !isSafeStoredUrl(ctaUrlRaw, true)) {
+      res.status(400).json({ error: 'Invalid button URL.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const priority = sanitizePriority(b.priority);
+    const expiresRaw = typeof b.expiresAt === 'string' ? b.expiresAt.trim() : '';
+    const expiresAt = expiresRaw && Number.isFinite(Date.parse(expiresRaw)) ? new Date(Date.parse(expiresRaw)).toISOString() : '';
+
+    const rec: AnnouncementRecord = {
+      id: `ann_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      title: title || (priority === 'urgent' ? 'URGENT ANNOUNCEMENT' : 'Important Update'),
+      message,
+      priority,
+      blinkFast: typeof b.blinkFast === 'boolean' ? b.blinkFast : priority === 'urgent',
+      autoPopup: typeof b.autoPopup === 'boolean' ? b.autoPopup : true,
+      dismissible: typeof b.dismissible === 'boolean' ? b.dismissible : true,
+      closeDelaySeconds: Math.max(0, Math.min(15, Math.floor(Number(b.closeDelaySeconds) || 0))),
+      imageUrl: imageUrlRaw.slice(0, 500),
+      audioUrl: audioUrlRaw.slice(0, 500),
+      audioMimeType: typeof b.audioMimeType === 'string' ? b.audioMimeType.trim().slice(0, 60) : '',
+      audioDurationSec: Math.max(0, Math.min(3600, Math.floor(Number(b.audioDurationSec) || 0))),
+      audioFileName: typeof b.audioFileName === 'string' ? b.audioFileName.trim().slice(0, 100) : '',
+      autoPlayAudio: Boolean(b.autoPlayAudio),
+      ctaLabel: typeof b.ctaLabel === 'string' ? b.ctaLabel.trim().slice(0, 60) : '',
+      ctaUrl: ctaUrlRaw.slice(0, 500),
+      active: typeof b.active === 'boolean' ? b.active : true,
+      pinned: Boolean(b.pinned),
+      expiresAt,
+      likesCount: 0,
+      likedDeviceIds: [],
+      viewsCount: 0,
+      audioPlaysCount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      publishedAt: nowIso,
+      createdBy: req.adminUser?.email || 'admin',
+    };
+
+    await withTransaction((draft) => {
+      if (!Array.isArray(draft.announcements)) draft.announcements = [];
+      draft.announcements.unshift(rec);
+      if (draft.announcements.length > 100) draft.announcements = draft.announcements.slice(0, 100);
+      addAuditLog(
+        draft,
+        'ANNOUNCEMENT_CREATED',
+        req.adminUser?.email || 'admin',
+        rec.id,
+        `Created ${rec.priority} announcement: ${rec.title}${rec.audioUrl ? ' (+voice)' : ''}`
+      );
+    });
+
+    if (rec.active && !isAnnouncementExpired(rec)) {
+      broadcastVisitorEvent('announcement_updated', {
+        announcement: toPublicAnnouncement(rec, ''),
+        forcePopup: rec.autoPopup,
+      });
+    }
+    res.json({ ok: true, announcement: toAdminAnnouncement(rec) });
+  });
+
+  app.put('/api/admin/announcements/:id', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const id = sanitizeId(req.params.id, 80);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid announcement ID.' });
+      return;
+    }
+    const b = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    if (typeof b.audioUrl === 'string' && b.audioUrl.trim() && !isSafeStoredUrl(b.audioUrl.trim(), true)) {
+      res.status(400).json({ error: 'Invalid audio URL.' });
+      return;
+    }
+    if (typeof b.imageUrl === 'string' && b.imageUrl.trim() && !isSafeStoredUrl(b.imageUrl.trim(), true)) {
+      res.status(400).json({ error: 'Invalid image URL.' });
+      return;
+    }
+    if (typeof b.ctaUrl === 'string' && b.ctaUrl.trim() && !isSafeStoredUrl(b.ctaUrl.trim(), true)) {
+      res.status(400).json({ error: 'Invalid button URL.' });
+      return;
+    }
+    const republish = Boolean(b.republish);
+    let updated: AnnouncementRecord | null = null;
+    let oldAudioUrl = '';
+    const nowIso = new Date().toISOString();
+
+    await withTransaction((draft) => {
+      if (!Array.isArray(draft.announcements)) draft.announcements = [];
+      const found = draft.announcements.find((a) => a.id === id);
+      if (!found) return;
+      oldAudioUrl = found.audioUrl || '';
+      if (typeof b.title === 'string') found.title = b.title.trim().slice(0, 140) || found.title;
+      if (typeof b.message === 'string') found.message = b.message.trim().slice(0, 2000);
+      if (b.priority !== undefined) found.priority = sanitizePriority(b.priority);
+      if (typeof b.blinkFast === 'boolean') found.blinkFast = b.blinkFast;
+      if (typeof b.autoPopup === 'boolean') found.autoPopup = b.autoPopup;
+      if (typeof b.dismissible === 'boolean') found.dismissible = b.dismissible;
+      if (b.closeDelaySeconds !== undefined) {
+        found.closeDelaySeconds = Math.max(0, Math.min(15, Math.floor(Number(b.closeDelaySeconds) || 0)));
+      }
+      if (typeof b.imageUrl === 'string') found.imageUrl = b.imageUrl.trim().slice(0, 500);
+      if (typeof b.audioUrl === 'string') found.audioUrl = b.audioUrl.trim().slice(0, 500);
+      if (typeof b.audioMimeType === 'string') found.audioMimeType = b.audioMimeType.trim().slice(0, 60);
+      if (b.audioDurationSec !== undefined) {
+        found.audioDurationSec = Math.max(0, Math.min(3600, Math.floor(Number(b.audioDurationSec) || 0)));
+      }
+      if (typeof b.audioFileName === 'string') found.audioFileName = b.audioFileName.trim().slice(0, 100);
+      if (typeof b.autoPlayAudio === 'boolean') found.autoPlayAudio = b.autoPlayAudio;
+      if (typeof b.ctaLabel === 'string') found.ctaLabel = b.ctaLabel.trim().slice(0, 60);
+      if (typeof b.ctaUrl === 'string') found.ctaUrl = b.ctaUrl.trim().slice(0, 500);
+      if (typeof b.active === 'boolean') found.active = b.active;
+      if (typeof b.pinned === 'boolean') found.pinned = b.pinned;
+      if (typeof b.expiresAt === 'string') {
+        const expRaw = b.expiresAt.trim();
+        found.expiresAt = expRaw && Number.isFinite(Date.parse(expRaw)) ? new Date(Date.parse(expRaw)).toISOString() : '';
+      }
+      found.updatedAt = nowIso;
+      if (republish) found.publishedAt = nowIso;
+      updated = { ...found };
+      addAuditLog(draft, 'ANNOUNCEMENT_UPDATED', req.adminUser?.email || 'admin', found.id, `Updated announcement: ${found.title}`);
+    });
+
+    if (!updated) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    const finalRec = updated as AnnouncementRecord;
+    if (oldAudioUrl && oldAudioUrl !== finalRec.audioUrl) {
+      deleteUnusedAudioFile(oldAudioUrl, storeState.announcements || []);
+    }
+    if (finalRec.active && !isAnnouncementExpired(finalRec)) {
+      broadcastVisitorEvent('announcement_updated', {
+        announcement: toPublicAnnouncement(finalRec, ''),
+        forcePopup: republish,
+      });
+    } else {
+      broadcastVisitorEvent('announcement_deleted', { id: finalRec.id });
+    }
+    res.json({ ok: true, announcement: toAdminAnnouncement(finalRec) });
+  });
+
+  app.post('/api/admin/announcements/:id/push', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const id = sanitizeId(req.params.id, 80);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid announcement ID.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    let pushed: AnnouncementRecord | null = null;
+    await withTransaction((draft) => {
+      if (!Array.isArray(draft.announcements)) draft.announcements = [];
+      const found = draft.announcements.find((a) => a.id === id);
+      if (!found) return;
+      found.active = true;
+      found.autoPopup = true;
+      found.publishedAt = nowIso;
+      found.updatedAt = nowIso;
+      if (isAnnouncementExpired(found)) found.expiresAt = '';
+      pushed = { ...found };
+      addAuditLog(draft, 'ANNOUNCEMENT_PUSHED_LIVE', req.adminUser?.email || 'admin', found.id, `Force-pushed live center popup: ${found.title}`);
+    });
+    if (!pushed) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    const finalRec = pushed as AnnouncementRecord;
+    broadcastVisitorEvent('announcement_updated', {
+      announcement: toPublicAnnouncement(finalRec, ''),
+      forcePopup: true,
+    });
+    res.json({
+      ok: true,
+      announcement: toAdminAnnouncement(finalRec),
+      onlineReached: getUniqueOnlineCount(),
+    });
+  });
+
+  app.delete('/api/admin/announcements/:id', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const id = sanitizeId(req.params.id, 80);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid announcement ID.' });
+      return;
+    }
+    let deletedAudioUrl = '';
+    let removed = false;
+    await withTransaction((draft) => {
+      if (!Array.isArray(draft.announcements)) draft.announcements = [];
+      const idx = draft.announcements.findIndex((a) => a.id === id);
+      if (idx < 0) return;
+      deletedAudioUrl = draft.announcements[idx].audioUrl || '';
+      const title = draft.announcements[idx].title;
+      draft.announcements.splice(idx, 1);
+      removed = true;
+      addAuditLog(draft, 'ANNOUNCEMENT_DELETED', req.adminUser?.email || 'admin', id, `Deleted announcement: ${title}`);
+    });
+    if (!removed) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    if (deletedAudioUrl) {
+      deleteUnusedAudioFile(deletedAudioUrl, storeState.announcements || []);
+    }
+    broadcastVisitorEvent('announcement_deleted', { id });
+    res.json({ ok: true, id });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Hidden Background Voices (Loading Screen + Key Verification Screen)
+  // ---------------------------------------------------------------------------
+  app.get('/api/public/voice-settings', publicApiLimiter, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      voiceSettings: storeState.voiceSettings || defaultVoiceSettings(),
+    });
+  });
+
+  app.get('/api/admin/voice-settings', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      voiceSettings: storeState.voiceSettings || defaultVoiceSettings(),
+    });
+  });
+
+  app.put('/api/admin/voice-settings', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const b = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const nowIso = new Date().toISOString();
+    let oldLoadingUrl = '';
+    let oldVerifyUrl = '';
+    let nextSettings: BackgroundVoiceSettingsRecord = defaultVoiceSettings();
+
+    await withTransaction((draft) => {
+      const current = draft.voiceSettings || defaultVoiceSettings();
+      oldLoadingUrl = current.loadingVoice?.audioUrl || '';
+      oldVerifyUrl = current.keyVerifyVoice?.audioUrl || '';
+
+      const nextLoading = b.loadingVoice !== undefined
+        ? sanitizeVoiceSlot(b.loadingVoice, current.loadingVoice)
+        : { ...current.loadingVoice };
+      const nextVerify = b.keyVerifyVoice !== undefined
+        ? sanitizeVoiceSlot(b.keyVerifyVoice, current.keyVerifyVoice)
+        : { ...current.keyVerifyVoice };
+
+      if (b.loadingVoice !== undefined) nextLoading.updatedAt = nowIso;
+      if (b.keyVerifyVoice !== undefined) nextVerify.updatedAt = nowIso;
+
+      nextSettings = {
+        loadingVoice: nextLoading,
+        keyVerifyVoice: nextVerify,
+        updatedAt: nowIso,
+      };
+      draft.voiceSettings = nextSettings;
+      addAuditLog(
+        draft,
+        'VOICE_SETTINGS_UPDATED',
+        req.adminUser?.email || 'admin',
+        'voice',
+        `Updated background voices (Loading: ${nextLoading.enabled && nextLoading.audioUrl ? 'ON' : 'OFF'}, Key Verify: ${nextVerify.enabled && nextVerify.audioUrl ? 'ON' : 'OFF'})`
+      );
+    });
+
+    if (oldLoadingUrl && oldLoadingUrl !== nextSettings.loadingVoice.audioUrl) {
+      deleteUnusedAudioFile(oldLoadingUrl, storeState.announcements || []);
+    }
+    if (oldVerifyUrl && oldVerifyUrl !== nextSettings.keyVerifyVoice.audioUrl) {
+      deleteUnusedAudioFile(oldVerifyUrl, storeState.announcements || []);
+    }
+
+    broadcastVisitorEvent('voice_settings_updated', { voiceSettings: nextSettings });
+    res.json({ ok: true, voiceSettings: nextSettings });
   });
 
   app.post('/api/admin/force-refresh', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
@@ -6422,20 +12890,290 @@ export async function createApp() {
     res.json({ ok: true });
   });
 
-  app.get('/api/admin/backup', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+  function collectReferencedMediaIds(store: ServerStore): Map<string, string> {
+    const map = new Map<string, string>();
+    const recordUrl = (rawUrl: unknown, kind: string) => {
+      if (typeof rawUrl !== 'string') return;
+      const m = /^\/api\/media\/([a-zA-Z0-9_-]{1,128})$/.exec(rawUrl.trim());
+      if (m?.[1] && !map.has(m[1])) {
+        map.set(m[1], kind);
+      }
+    };
+    const s = store.siteSettings;
+    recordUrl(s.logoUrl, 'logo');
+    recordUrl(s.loadingLogoUrl, 'loading_logo');
+    recordUrl(s.activationPhotoUrl, 'activation_photo');
+    recordUrl(s.ownerPhotoUrl, 'owner_photo');
+    recordUrl(s.announcementImageUrl, 'announcement');
+    recordUrl(s.homeBannerUrl, 'banner');
+    if (Array.isArray(s.homeBanners)) {
+      for (const slide of s.homeBanners) {
+        recordUrl(slide?.imageUrl, 'banner');
+      }
+    }
+    for (const book of Object.values(store.customBooks)) {
+      recordUrl(book?.coverImageUrl, 'asset');
+    }
+    if (fs.existsSync(UPLOADS_DIR)) {
+      try {
+        for (const fileName of fs.readdirSync(UPLOADS_DIR)) {
+          const m = /^([a-zA-Z0-9_-]{1,128})\.(png|jpg|jpeg|webp|gif)$/i.exec(fileName);
+          if (m?.[1] && !map.has(m[1])) {
+            const guessedKind = m[1].startsWith('logo_')
+              ? 'logo'
+              : m[1].startsWith('loading_logo_')
+                ? 'loading_logo'
+                : m[1].startsWith('activation_photo_')
+                  ? 'activation_photo'
+                  : m[1].startsWith('owner_photo_')
+                    ? 'owner_photo'
+                    : m[1].startsWith('banner_')
+                      ? 'banner'
+                      : m[1].startsWith('announcement_')
+                        ? 'announcement'
+                        : 'asset';
+            map.set(m[1], guessedKind);
+          }
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+    return map;
+  }
+
+  function guessMimeFromExt(ext: string): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | null {
+    const e = ext.toLowerCase();
+    if (e === 'png') return 'image/png';
+    if (e === 'jpg' || e === 'jpeg') return 'image/jpeg';
+    if (e === 'webp') return 'image/webp';
+    if (e === 'gif') return 'image/gif';
+    return null;
+  }
+
+  app.get('/api/admin/backup', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    const scope = req.query.scope === 'photos_arolinks' ? 'photos_arolinks' : 'full';
+    const isPhotosAroLinksOnly = scope === 'photos_arolinks';
+    const includeSecrets = isPhotosAroLinksOnly ? true : req.query.includeSecrets !== '0';
+    const includeMedia = isPhotosAroLinksOnly ? true : req.query.includeMedia !== '0';
+
+    const mediaAssets: Record<string, { assetId: string; kind: string; mimeType: string; dataBase64: string }> = {};
+    if (includeMedia) {
+      const refs = collectReferencedMediaIds(storeState);
+      const resolvedUploads = path.resolve(UPLOADS_DIR);
+      for (const [assetId, kind] of refs.entries()) {
+        if (Object.keys(mediaAssets).length >= 50) break;
+        const cached = mediaMemoryCache.get(assetId);
+        if (cached?.buf?.length) {
+          const b64 = cached.buf.toString('base64');
+          if (b64.length <= 480_000) {
+            mediaAssets[assetId] = { assetId, kind, mimeType: cached.mimeType, dataBase64: b64 };
+            continue;
+          }
+        }
+        let loadedFromDisk = false;
+        if (fs.existsSync(resolvedUploads)) {
+          for (const ext of ['png', 'jpg', 'jpeg', 'webp', 'gif']) {
+            const fp = path.resolve(resolvedUploads, `${assetId}.${ext}`);
+            if (!fp.startsWith(resolvedUploads + path.sep) || !fs.existsSync(fp)) continue;
+            try {
+              const buf = fs.readFileSync(fp);
+              const mimeType = guessMimeFromExt(ext);
+              const b64 = buf.toString('base64');
+              if (mimeType && b64.length >= 10 && b64.length <= 480_000) {
+                mediaAssets[assetId] = { assetId, kind, mimeType, dataBase64: b64 };
+                loadedFromDisk = true;
+                break;
+              }
+            } catch {
+              // continue
+            }
+          }
+        }
+        if (loadedFromDisk) continue;
+        const docFields = await fetchPublicFirestoreDoc('publicAssets', assetId).catch(() => null);
+        if (docFields) {
+          const mimeType = typeof docFields.mimeType === 'string' ? docFields.mimeType : '';
+          const dataBase64 = typeof docFields.dataBase64 === 'string' ? docFields.dataBase64 : '';
+          const docKind = typeof docFields.kind === 'string' ? docFields.kind : kind;
+          if (mimeToExt(mimeType) && dataBase64.length >= 10 && dataBase64.length <= 480_000) {
+            mediaAssets[assetId] = { assetId, kind: docKind, mimeType, dataBase64 };
+          }
+        }
+      }
+    }
+
+    // Collect voice audio files from disk (referenced by announcements & background voices) + Firestore fallback
+    const audioAssets: Record<string, { audioId: string; ext: string; mimeType: string; dataBase64: string; sizeBytes: number }> = {};
+    if (includeMedia && !isPhotosAroLinksOnly) {
+      const resolvedAudioDir = path.resolve(AUDIO_DIR);
+      const audioIdSet = new Set<string>();
+      const addAudioUrl = (u?: string) => {
+        if (!u || !u.startsWith('/api/audio/')) return;
+        const id = sanitizeId(u.slice('/api/audio/'.length).split('?')[0], 128);
+        if (id) audioIdSet.add(id);
+      };
+      addAudioUrl(storeState.voiceSettings?.loadingVoice?.audioUrl);
+      addAudioUrl(storeState.voiceSettings?.keyVerifyVoice?.audioUrl);
+      for (const ann of Array.isArray(storeState.announcements) ? storeState.announcements : []) {
+        addAudioUrl(ann.audioUrl);
+      }
+      if (fs.existsSync(resolvedAudioDir)) {
+        try {
+          for (const entry of fs.readdirSync(resolvedAudioDir)) {
+            const m = /^([a-zA-Z0-9_-]+)\.(mp3|wav|ogg|webm|m4a)$/.exec(entry);
+            if (m && m[1]) audioIdSet.add(m[1]);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      for (const audioId of audioIdSet) {
+        if (Object.keys(audioAssets).length >= 25) break;
+        let loaded = false;
+        if (fs.existsSync(resolvedAudioDir)) {
+          for (const ext of ['mp3', 'wav', 'ogg', 'webm', 'm4a']) {
+            const fp = path.resolve(resolvedAudioDir, `${audioId}.${ext}`);
+            if (!fp.startsWith(resolvedAudioDir + path.sep) || !fs.existsSync(fp)) continue;
+            try {
+              const buf = fs.readFileSync(fp);
+              if (buf.length > 0 && buf.length <= 8 * 1024 * 1024 && verifyAudioMagicBytes(buf, ext)) {
+                audioAssets[audioId] = {
+                  audioId,
+                  ext,
+                  mimeType: audioMimeForExt(ext),
+                  dataBase64: buf.toString('base64'),
+                  sizeBytes: buf.length,
+                };
+                loaded = true;
+                break;
+              }
+            } catch {
+              // continue
+            }
+          }
+        }
+        if (loaded || !firebaseProjectId) continue;
+        const meta = await fetchPublicFirestoreDoc('publicAudio', audioId).catch(() => null);
+        if (meta) {
+          const metaExt = typeof meta.ext === 'string' ? meta.ext.trim().toLowerCase() : '';
+          const totalChunks = typeof meta.totalChunks === 'number' ? Math.floor(meta.totalChunks) : 0;
+          if (['mp3', 'wav', 'ogg', 'webm', 'm4a'].includes(metaExt) && totalChunks >= 1 && totalChunks <= 20) {
+            const parts: string[] = [];
+            let ok = true;
+            for (let i = 0; i < totalChunks; i++) {
+              const ch = await fetchPublicFirestoreDoc(`publicAudio/${audioId}/chunks`, String(i), true).catch(() => null);
+              const b64 = typeof ch?.dataBase64 === 'string' ? ch.dataBase64 : '';
+              if (!b64) {
+                ok = false;
+                break;
+              }
+              parts.push(b64);
+            }
+            if (ok && parts.length === totalChunks) {
+              const joined = parts.join('');
+              const buf = Buffer.from(joined, 'base64');
+              if (buf.length > 0 && buf.length <= 8 * 1024 * 1024 && verifyAudioMagicBytes(buf, metaExt)) {
+                audioAssets[audioId] = {
+                  audioId,
+                  ext: metaExt,
+                  mimeType: audioMimeForExt(metaExt),
+                  dataBase64: joined,
+                  sizeBytes: buf.length,
+                };
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const s = storeState.siteSettings;
+    const photoSlots = {
+      logoUrl: s.logoUrl || '',
+      loadingLogoUrl: s.loadingLogoUrl || '',
+      activationPhotoUrl: s.activationPhotoUrl || '',
+      ownerPhotoUrl: s.ownerPhotoUrl || '',
+      announcementImageUrl: s.announcementImageUrl || '',
+      homeBannerUrl: s.homeBannerUrl || '',
+      homeBanners: Array.isArray(s.homeBanners) ? s.homeBanners.slice(0, 7) : [],
+    };
+    const photoSlotsCount = [
+      photoSlots.logoUrl,
+      photoSlots.loadingLogoUrl,
+      photoSlots.activationPhotoUrl,
+      photoSlots.ownerPhotoUrl,
+      photoSlots.announcementImageUrl,
+    ].filter(Boolean).length + photoSlots.homeBanners.length;
+    const announcementsList = Array.isArray(storeState.announcements) ? storeState.announcements : [];
+    const voiceSettingsObj = storeState.voiceSettings || defaultVoiceSettings();
+
+    const backupPayload = isPhotosAroLinksOnly
+      ? {
+          schemaVersion: 3,
+          scope: 'photos_arolinks',
+          arolinksConfig: {
+            apiUrl: storeState.arolinksConfig.apiUrl || '',
+            apiToken: storeState.arolinksConfig.apiToken || '',
+          },
+          arolinksLinks: storeState.arolinksLinks,
+          photoSlots,
+          mediaAssets,
+        }
+      : {
+          schemaVersion: 3,
+          scope: 'full',
+          siteSettings: storeState.siteSettings,
+          keySettings: storeState.keySettings,
+          ...(includeSecrets
+            ? {
+                arolinksConfig: {
+                  apiUrl: storeState.arolinksConfig.apiUrl || '',
+                  apiToken: storeState.arolinksConfig.apiToken || '',
+                },
+              }
+            : {}),
+          arolinksLinks: storeState.arolinksLinks,
+          securityShield: storeState.securityShield,
+          liveBroadcast: storeState.liveBroadcast,
+          accessKeys: storeState.accessKeys,
+          activations: storeState.activations,
+          customBooks: storeState.customBooks,
+          blockedDevices: storeState.blockedDevices,
+          adminMembers: storeState.adminMembers,
+          announcements: announcementsList,
+          voiceSettings: voiceSettingsObj,
+          trafficStats: storeState.trafficStats || defaultTrafficStats(),
+          leaderboardProfiles: storeState.leaderboardProfiles || {},
+          leaderboardAttempts: (storeState.leaderboardAttempts || []).slice(0, 400),
+          mediaAssets,
+          audioAssets,
+        };
+
     res.json({
       ok: true,
+      schemaVersion: 3,
+      scope,
       exportedAt: new Date().toISOString(),
-      backup: {
-        siteSettings: storeState.siteSettings,
-        keySettings: storeState.keySettings,
-        arolinksLinks: storeState.arolinksLinks,
-        accessKeys: storeState.accessKeys,
-        activations: storeState.activations,
-        customBooks: storeState.customBooks,
-        blockedDevices: storeState.blockedDevices,
-        adminMembers: storeState.adminMembers,
+      includesSecrets: includeSecrets,
+      counts: {
+        mediaAssets: Object.keys(mediaAssets).length,
+        audioAssets: Object.keys(audioAssets).length,
+        announcements: isPhotosAroLinksOnly ? 0 : announcementsList.length,
+        hasVoiceSettings: !isPhotosAroLinksOnly,
+        hasTrafficStats: !isPhotosAroLinksOnly && Boolean(storeState.trafficStats),
+        photoSlots: photoSlotsCount,
+        customBooks: isPhotosAroLinksOnly ? 0 : Object.keys(storeState.customBooks).length,
+        accessKeys: isPhotosAroLinksOnly ? 0 : Object.keys(storeState.accessKeys).length,
+        activations: isPhotosAroLinksOnly ? 0 : storeState.activations.length,
+        arolinksLinks: storeState.arolinksLinks.length,
+        blockedDevices: isPhotosAroLinksOnly ? 0 : Object.keys(storeState.blockedDevices).length,
+        adminMembers: isPhotosAroLinksOnly ? 0 : Object.keys(storeState.adminMembers).length,
+        hasApiUrl: Boolean(includeSecrets && storeState.arolinksConfig.apiUrl),
+        hasApiToken: Boolean(includeSecrets && storeState.arolinksConfig.apiToken),
       },
+      backup: backupPayload,
     });
   });
 
@@ -6447,48 +13185,395 @@ export async function createApp() {
       return;
     }
 
+    const isPhotosAroLinksOnly = backup.scope === 'photos_arolinks' || raw?.scope === 'photos_arolinks';
+    let restoredMediaCount = 0;
+    const restoredMediaAssets: Array<{ assetId: string; kind: string; mimeType: string; dataBase64: string }> = [];
+    if (backup.mediaAssets && typeof backup.mediaAssets === 'object' && !Array.isArray(backup.mediaAssets)) {
+      if (!fs.existsSync(UPLOADS_DIR)) {
+        fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
+      }
+      const resolvedUploads = path.resolve(UPLOADS_DIR);
+      const entries = Object.entries(backup.mediaAssets as Record<string, unknown>).slice(0, 50);
+      for (const [rawKey, itemVal] of entries) {
+        if (!itemVal || typeof itemVal !== 'object' || Array.isArray(itemVal)) continue;
+        const item = itemVal as Record<string, unknown>;
+        const assetId = sanitizeId(item.assetId || rawKey, 128);
+        const mimeType = typeof item.mimeType === 'string' ? item.mimeType.trim().toLowerCase() : '';
+        const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.trim() : '';
+        const rawKind = typeof item.kind === 'string' ? item.kind.trim() : 'asset';
+        const kind = ['logo', 'loading_logo', 'activation_photo', 'owner_photo', 'banner', 'announcement', 'asset'].includes(rawKind)
+          ? rawKind
+          : 'asset';
+        const ext = mimeToExt(mimeType);
+        if (!assetId || !ext || dataBase64.length < 10 || dataBase64.length > 480_000) continue;
+        const buf = Buffer.from(dataBase64, 'base64');
+        if (!buf.length || !verifyImageMagicBytes(buf, ext)) continue;
+
+        const filePath = path.resolve(resolvedUploads, `${assetId}.${ext}`);
+        if (!filePath.startsWith(resolvedUploads + path.sep)) continue;
+        try {
+          fs.writeFileSync(filePath, buf, { mode: 0o600 });
+          mediaMemoryCache.set(assetId, {
+            mimeType,
+            buf,
+            expiresAt: Date.now() + 30 * 60_000,
+          });
+          restoredMediaCount += 1;
+          restoredMediaAssets.push({ assetId, kind, mimeType, dataBase64 });
+        } catch {
+          // continue restoring remaining assets
+        }
+      }
+    }
+
+    let restoredAudioCount = 0;
+    const restoredAudioAssets: Array<{ audioId: string; ext: string; mimeType: string; dataBase64: string; sizeBytes: number }> = [];
+    if (!isPhotosAroLinksOnly && backup.audioAssets && typeof backup.audioAssets === 'object' && !Array.isArray(backup.audioAssets)) {
+      if (!fs.existsSync(AUDIO_DIR)) {
+        fs.mkdirSync(AUDIO_DIR, { recursive: true, mode: 0o700 });
+      }
+      const resolvedAudioDir = path.resolve(AUDIO_DIR);
+      const audioEntries = Object.entries(backup.audioAssets as Record<string, unknown>).slice(0, 25);
+      for (const [rawKey, itemVal] of audioEntries) {
+        if (!itemVal || typeof itemVal !== 'object' || Array.isArray(itemVal)) continue;
+        const item = itemVal as Record<string, unknown>;
+        const audioId = sanitizeId(item.audioId || rawKey, 128);
+        const ext = typeof item.ext === 'string' ? item.ext.trim().toLowerCase() : '';
+        const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.trim() : '';
+        if (!audioId || !['mp3', 'wav', 'ogg', 'webm', 'm4a'].includes(ext) || dataBase64.length < 24) continue;
+        const buf = Buffer.from(dataBase64, 'base64');
+        if (!buf.length || buf.length > 8 * 1024 * 1024 || !verifyAudioMagicBytes(buf, ext)) continue;
+        const filePath = path.resolve(resolvedAudioDir, `${audioId}.${ext}`);
+        if (!filePath.startsWith(resolvedAudioDir + path.sep)) continue;
+        try {
+          fs.writeFileSync(filePath, buf, { mode: 0o600 });
+          const mimeType = audioMimeForExt(ext);
+          restoredAudioCount += 1;
+          restoredAudioAssets.push({ audioId, ext, mimeType, dataBase64, sizeBytes: buf.length });
+        } catch {
+          // continue restoring remaining audio files
+        }
+      }
+    }
+
+    let restoredBooksCount = 0;
+    let restoredAnnouncementsCount = 0;
+    let restoredVoiceSettingsFlag = false;
+    let restoredTrafficStatsFlag = false;
     await withTransaction((draft) => {
-      if (backup.siteSettings && typeof backup.siteSettings === 'object') {
+      if (backup.photoSlots && typeof backup.photoSlots === 'object' && !Array.isArray(backup.photoSlots)) {
+        const ps = backup.photoSlots as Record<string, unknown>;
+        const safeSlot = (val: unknown, fallback: string) =>
+          typeof val === 'string' && (!val.trim() || /^(\/[a-zA-Z0-9_.\-/]+|https?:\/\/[^\s]+)$/.test(val.trim()))
+            ? val.trim().slice(0, 500)
+            : fallback;
+        draft.siteSettings = {
+          ...draft.siteSettings,
+          logoUrl: safeSlot(ps.logoUrl, draft.siteSettings.logoUrl) || draft.siteSettings.logoUrl,
+          loadingLogoUrl: safeSlot(ps.loadingLogoUrl, draft.siteSettings.loadingLogoUrl),
+          activationPhotoUrl: safeSlot(ps.activationPhotoUrl, draft.siteSettings.activationPhotoUrl),
+          ownerPhotoUrl: safeSlot(ps.ownerPhotoUrl, draft.siteSettings.ownerPhotoUrl),
+          announcementImageUrl: safeSlot(ps.announcementImageUrl, draft.siteSettings.announcementImageUrl),
+          homeBannerUrl: safeSlot(ps.homeBannerUrl, draft.siteSettings.homeBannerUrl),
+          ...(Array.isArray(ps.homeBanners)
+            ? {
+                homeBanners: ps.homeBanners
+                  .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
+                  .slice(0, 7)
+                  .map((b, idx) => ({
+                    id: sanitizeId(b.id) || `banner_${idx + 1}`,
+                    imageUrl: safeSlot(b.imageUrl, ''),
+                    title: typeof b.title === 'string' ? b.title.slice(0, 140) : '',
+                    subtitle: typeof b.subtitle === 'string' ? b.subtitle.slice(0, 200) : '',
+                    textStyle: (b.textStyle === 'red_white' || b.textStyle === 'orange' || b.textStyle === 'gold'
+                      ? b.textStyle
+                      : 'white') as 'white' | 'red_white' | 'orange' | 'gold',
+                    textPosition: (b.textPosition === 'center' ? 'center' : 'bottom') as 'center' | 'bottom',
+                    linkUrl: safeSlot(b.linkUrl, ''),
+                  }))
+                  .filter((b) => Boolean(b.imageUrl)),
+              }
+            : {}),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      if (!isPhotosAroLinksOnly && backup.siteSettings && typeof backup.siteSettings === 'object' && !Array.isArray(backup.siteSettings)) {
         draft.siteSettings = {
           ...draft.siteSettings,
           ...(backup.siteSettings as Partial<SiteConfig>),
           updatedAt: new Date().toISOString(),
         };
       }
-      if (backup.keySettings && typeof backup.keySettings === 'object') {
+      if (!isPhotosAroLinksOnly && backup.keySettings && typeof backup.keySettings === 'object' && !Array.isArray(backup.keySettings)) {
         draft.keySettings = {
           ...draft.keySettings,
           ...(backup.keySettings as Partial<KeyConfig>),
         };
       }
-      if (Array.isArray(backup.arolinksLinks)) {
-        draft.arolinksLinks = backup.arolinksLinks as AroLinksLinkItem[];
+      if (backup.arolinksConfig && typeof backup.arolinksConfig === 'object' && !Array.isArray(backup.arolinksConfig)) {
+        const cfg = backup.arolinksConfig as Record<string, unknown>;
+        const nextUrl = typeof cfg.apiUrl === 'string' && (!cfg.apiUrl.trim() || isSafeExternalUrl(cfg.apiUrl.trim(), false))
+          ? cfg.apiUrl.trim().slice(0, 500)
+          : draft.arolinksConfig.apiUrl;
+        const nextToken = typeof cfg.apiToken === 'string' ? cfg.apiToken.trim().slice(0, 500) : '';
+        draft.arolinksConfig = {
+          apiUrl: nextUrl,
+          apiToken: nextToken || draft.arolinksConfig.apiToken,
+          ...(nextToken && HAS_PERSISTENT_SIGNING_SECRET
+            ? { apiTokenEncrypted: encryptSecret(nextToken) }
+            : {}),
+        };
       }
-      if (backup.accessKeys && typeof backup.accessKeys === 'object' && !Array.isArray(backup.accessKeys)) {
+      if (Array.isArray(backup.arolinksLinks)) {
+        draft.arolinksLinks = backup.arolinksLinks
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .slice(0, 50)
+          .map((item, idx) => ({
+            id: sanitizeId(item.id) || `link_${idx + 1}`,
+            label: typeof item.label === 'string' ? item.label.slice(0, 80) : `Gate ${idx + 1}`,
+            destinationUrl:
+              typeof item.destinationUrl === 'string' && isSafeExternalUrl(item.destinationUrl, false)
+                ? item.destinationUrl.trim().slice(0, 500)
+                : '',
+            sequence: typeof item.sequence === 'number' ? item.sequence : idx + 1,
+            enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+            customAlias: typeof item.customAlias === 'string' ? item.customAlias.slice(0, 80) : '',
+            apiOptions: typeof item.apiOptions === 'string' ? item.apiOptions.slice(0, 300) : '',
+          }));
+      }
+      if (!isPhotosAroLinksOnly && backup.securityShield && typeof backup.securityShield === 'object' && !Array.isArray(backup.securityShield)) {
+        const sh = backup.securityShield as Record<string, unknown>;
+        const siteKeyRaw = typeof sh.turnstileSiteKey === 'string' ? sh.turnstileSiteKey.trim().slice(0, 120) : draft.securityShield.turnstileSiteKey;
+        draft.securityShield = {
+          ...draft.securityShield,
+          enabled: typeof sh.enabled === 'boolean' ? sh.enabled : draft.securityShield.enabled,
+          wafEnabled: typeof sh.wafEnabled === 'boolean' ? sh.wafEnabled : draft.securityShield.wafEnabled,
+          badBotBlockEnabled: typeof sh.badBotBlockEnabled === 'boolean' ? sh.badBotBlockEnabled : draft.securityShield.badBotBlockEnabled,
+          allowSearchBots: typeof sh.allowSearchBots === 'boolean' ? sh.allowSearchBots : draft.securityShield.allowSearchBots,
+          underAttackMode: typeof sh.underAttackMode === 'boolean' ? sh.underAttackMode : draft.securityShield.underAttackMode,
+          rateLimitBurstPerMin:
+            typeof sh.rateLimitBurstPerMin === 'number' && Number.isFinite(sh.rateLimitBurstPerMin)
+              ? Math.max(20, Math.min(2000, Math.floor(sh.rateLimitBurstPerMin)))
+              : draft.securityShield.rateLimitBurstPerMin,
+          autoBanMinutes:
+            typeof sh.autoBanMinutes === 'number' && Number.isFinite(sh.autoBanMinutes)
+              ? Math.max(1, Math.min(1440, Math.floor(sh.autoBanMinutes)))
+              : draft.securityShield.autoBanMinutes,
+          turnstileEnabled: typeof sh.turnstileEnabled === 'boolean' ? sh.turnstileEnabled : draft.securityShield.turnstileEnabled,
+          turnstileSiteKey: /^[a-zA-Z0-9_-]*$/.test(siteKeyRaw) ? siteKeyRaw : draft.securityShield.turnstileSiteKey,
+          originLockEnabled: typeof sh.originLockEnabled === 'boolean' ? sh.originLockEnabled : draft.securityShield.originLockEnabled,
+          antiProxyEnabled: typeof sh.antiProxyEnabled === 'boolean' ? sh.antiProxyEnabled : draft.securityShield.antiProxyEnabled,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      if (!isPhotosAroLinksOnly && backup.liveBroadcast && typeof backup.liveBroadcast === 'object' && !Array.isArray(backup.liveBroadcast)) {
+        const lb = backup.liveBroadcast as Record<string, unknown>;
+        draft.liveBroadcast = {
+          message: typeof lb.message === 'string' ? lb.message.slice(0, 240) : '',
+          style: lb.style === 'urgent' || lb.style === 'gold' ? lb.style : 'info',
+          targetDeviceId: typeof lb.targetDeviceId === 'string' && lb.targetDeviceId ? lb.targetDeviceId.slice(0, 128) : '*',
+          active: Boolean(lb.active),
+          publishedAt: typeof lb.publishedAt === 'string' && lb.publishedAt ? lb.publishedAt : new Date().toISOString(),
+        };
+      }
+      if (!isPhotosAroLinksOnly && backup.accessKeys && typeof backup.accessKeys === 'object' && !Array.isArray(backup.accessKeys)) {
         draft.accessKeys = {
           ...draft.accessKeys,
           ...(backup.accessKeys as Record<string, AccessKeyRecord>),
         };
       }
-      if (Array.isArray(backup.activations)) {
+      if (!isPhotosAroLinksOnly && Array.isArray(backup.activations)) {
         draft.activations = backup.activations as KeyActivationRecord[];
       }
-      if (backup.customBooks && typeof backup.customBooks === 'object' && !Array.isArray(backup.customBooks)) {
+      if (!isPhotosAroLinksOnly && backup.customBooks && typeof backup.customBooks === 'object' && !Array.isArray(backup.customBooks)) {
         for (const [id, bookVal] of Object.entries(backup.customBooks as Record<string, unknown>)) {
           if (bookVal && typeof bookVal === 'object' && !Array.isArray(bookVal)) {
             const clean = sanitizeCustomBookFromUnknown(id, bookVal as Record<string, unknown>);
-            if (clean) draft.customBooks[clean.id] = clean;
+            if (clean) {
+              draft.customBooks[clean.id] = clean;
+              restoredBooksCount += 1;
+            }
           }
         }
       }
-      if (backup.blockedDevices && typeof backup.blockedDevices === 'object' && !Array.isArray(backup.blockedDevices)) {
+      if (!isPhotosAroLinksOnly && backup.blockedDevices && typeof backup.blockedDevices === 'object' && !Array.isArray(backup.blockedDevices)) {
         draft.blockedDevices = {
           ...draft.blockedDevices,
           ...(backup.blockedDevices as Record<string, BlockedDeviceRecord>),
         };
       }
-      addAuditLog(draft, 'BACKUP_RESTORED', req.adminUser?.email || 'admin', 'restore', 'Restored portal state from JSON backup');
+      if (!isPhotosAroLinksOnly && backup.adminMembers && typeof backup.adminMembers === 'object' && !Array.isArray(backup.adminMembers)) {
+        draft.adminMembers = {
+          ...draft.adminMembers,
+          ...(backup.adminMembers as Record<string, AdminMemberRecord>),
+        };
+      }
+      if (!isPhotosAroLinksOnly && backup.voiceSettings && typeof backup.voiceSettings === 'object' && !Array.isArray(backup.voiceSettings)) {
+        const vs = backup.voiceSettings as Record<string, unknown>;
+        const base = draft.voiceSettings || defaultVoiceSettings();
+        draft.voiceSettings = {
+          loadingVoice: sanitizeVoiceSlot(vs.loadingVoice, base.loadingVoice),
+          keyVerifyVoice: sanitizeVoiceSlot(vs.keyVerifyVoice, base.keyVerifyVoice),
+          updatedAt: new Date().toISOString(),
+        };
+        restoredVoiceSettingsFlag = true;
+      }
+      if (!isPhotosAroLinksOnly && Array.isArray(backup.announcements)) {
+        const nowIso = new Date().toISOString();
+        const existingMap = new Map<string, AnnouncementRecord>();
+        for (const a of Array.isArray(draft.announcements) ? draft.announcements : []) {
+          existingMap.set(a.id, a);
+        }
+        const safeAnnUrl = (v: unknown) =>
+          typeof v === 'string' && v.trim() && isSafeStoredUrl(v.trim(), true) ? v.trim().slice(0, 500) : '';
+        const cleanedList: AnnouncementRecord[] = [];
+        for (const rawItem of backup.announcements.slice(0, 100)) {
+          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+          const item = rawItem as Record<string, unknown>;
+          const id = sanitizeId(item.id, 80) || `ann_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          const prev = existingMap.get(id);
+          cleanedList.push({
+            id,
+            title: typeof item.title === 'string' ? item.title.slice(0, 140) : '',
+            message: typeof item.message === 'string' ? item.message.slice(0, 2000) : '',
+            priority: sanitizePriority(item.priority),
+            blinkFast: Boolean(item.blinkFast),
+            autoPopup: item.autoPopup !== false,
+            dismissible: item.dismissible !== false,
+            closeDelaySeconds:
+              typeof item.closeDelaySeconds === 'number' && Number.isFinite(item.closeDelaySeconds)
+                ? Math.max(0, Math.min(15, Math.floor(item.closeDelaySeconds)))
+                : 0,
+            imageUrl: safeAnnUrl(item.imageUrl),
+            audioUrl: safeAnnUrl(item.audioUrl),
+            audioMimeType: typeof item.audioMimeType === 'string' ? item.audioMimeType.slice(0, 60) : '',
+            audioDurationSec:
+              typeof item.audioDurationSec === 'number' && Number.isFinite(item.audioDurationSec)
+                ? Math.max(0, Math.min(3600, Math.floor(item.audioDurationSec)))
+                : 0,
+            audioFileName: typeof item.audioFileName === 'string' ? item.audioFileName.slice(0, 120) : '',
+            autoPlayAudio: item.autoPlayAudio !== false,
+            ctaLabel: typeof item.ctaLabel === 'string' ? item.ctaLabel.slice(0, 60) : '',
+            ctaUrl: safeAnnUrl(item.ctaUrl),
+            active: item.active !== false,
+            pinned: Boolean(item.pinned),
+            expiresAt: typeof item.expiresAt === 'string' ? item.expiresAt.slice(0, 60) : '',
+            likesCount: Math.max(
+              0,
+              Math.floor(Number(item.likesCount) || prev?.likesCount || 0)
+            ),
+            likedDeviceIds: Array.isArray(item.likedDeviceIds)
+              ? item.likedDeviceIds.filter((s): s is string => typeof s === 'string').slice(-5000)
+              : Array.isArray(prev?.likedDeviceIds)
+                ? prev!.likedDeviceIds
+                : [],
+            viewsCount: Math.max(
+              0,
+              Math.floor(Number(item.viewsCount) || prev?.viewsCount || 0)
+            ),
+            audioPlaysCount: Math.max(
+              0,
+              Math.floor(Number(item.audioPlaysCount) || prev?.audioPlaysCount || 0)
+            ),
+            createdAt: typeof item.createdAt === 'string' && item.createdAt ? item.createdAt.slice(0, 60) : nowIso,
+            updatedAt: nowIso,
+            publishedAt: typeof item.publishedAt === 'string' && item.publishedAt ? item.publishedAt.slice(0, 60) : nowIso,
+            createdBy: typeof item.createdBy === 'string' ? item.createdBy.slice(0, 120) : req.adminUser?.email || 'admin',
+          });
+        }
+        draft.announcements = cleanedList;
+        restoredAnnouncementsCount = cleanedList.length;
+      }
+      if (!isPhotosAroLinksOnly && backup.trafficStats && typeof backup.trafficStats === 'object' && !Array.isArray(backup.trafficStats)) {
+        const ts = backup.trafficStats as Record<string, unknown>;
+        const def = defaultTrafficStats();
+        const cur = draft.trafficStats || def;
+        const dbk = ts.deviceBreakdown && typeof ts.deviceBreakdown === 'object' ? (ts.deviceBreakdown as Record<string, unknown>) : {};
+        draft.trafficStats = {
+          totalVisits: Math.max(cur.totalVisits || 0, Math.floor(Number(ts.totalVisits) || 0)),
+          totalUniqueVisitors: Math.max(cur.totalUniqueVisitors || 0, Math.floor(Number(ts.totalUniqueVisitors) || 0)),
+          knownDeviceIds: Array.isArray(ts.knownDeviceIds)
+            ? Array.from(new Set([...(cur.knownDeviceIds || []), ...ts.knownDeviceIds.filter((s): s is string => typeof s === 'string')])).slice(-5000)
+            : cur.knownDeviceIds || [],
+          todayDate:
+            typeof ts.todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ts.todayDate)
+              ? ts.todayDate
+              : def.todayDate,
+          todayUniqueDeviceIds: Array.isArray(ts.todayUniqueDeviceIds)
+            ? ts.todayUniqueDeviceIds.filter((s): s is string => typeof s === 'string').slice(-5000)
+            : cur.todayUniqueDeviceIds || [],
+          hourlyToday: ts.hourlyToday && typeof ts.hourlyToday === 'object' ? (ts.hourlyToday as Record<string, number>) : cur.hourlyToday || {},
+          dailyBuckets: ts.dailyBuckets && typeof ts.dailyBuckets === 'object' ? (ts.dailyBuckets as Record<string, TrafficDailyBucket>) : cur.dailyBuckets || {},
+          peakOnline: Math.max(cur.peakOnline || 0, Math.floor(Number(ts.peakOnline) || 0)),
+          peakOnlineAt: typeof ts.peakOnlineAt === 'string' ? ts.peakOnlineAt : cur.peakOnlineAt || '',
+          deviceBreakdown: {
+            mobile: Math.max(cur.deviceBreakdown?.mobile || 0, Math.floor(Number(dbk.mobile) || 0)),
+            desktop: Math.max(cur.deviceBreakdown?.desktop || 0, Math.floor(Number(dbk.desktop) || 0)),
+            tablet: Math.max(cur.deviceBreakdown?.tablet || 0, Math.floor(Number(dbk.tablet) || 0)),
+          },
+          browserBreakdown: ts.browserBreakdown && typeof ts.browserBreakdown === 'object' ? (ts.browserBreakdown as Record<string, number>) : cur.browserBreakdown || {},
+          osBreakdown: ts.osBreakdown && typeof ts.osBreakdown === 'object' ? (ts.osBreakdown as Record<string, number>) : cur.osBreakdown || {},
+          recentVisits: Array.isArray(ts.recentVisits) ? (ts.recentVisits as TrafficVisitLog[]).slice(0, 60) : cur.recentVisits || [],
+        };
+        restoredTrafficStatsFlag = true;
+      }
+      if (!isPhotosAroLinksOnly && backup.leaderboardProfiles && typeof backup.leaderboardProfiles === 'object' && !Array.isArray(backup.leaderboardProfiles)) {
+        if (!draft.leaderboardProfiles) draft.leaderboardProfiles = {};
+        for (const [k, v] of Object.entries(backup.leaderboardProfiles as Record<string, unknown>).slice(0, 5000)) {
+          if (!v || typeof v !== 'object') continue;
+          const rec = v as Partial<LeaderboardProfileRecord>;
+          const pid = sanitizeId(rec.playerId || k, 128);
+          const nm = sanitizeStudentName(rec.displayName);
+          if (!pid || !nm) continue;
+          draft.leaderboardProfiles[pid] = {
+            playerId: pid,
+            playerTag: typeof rec.playerTag === 'string' ? rec.playerTag.slice(0, 32) : `RKX-${pid.slice(-4).toUpperCase()}`,
+            deviceIdHash: typeof rec.deviceIdHash === 'string' ? rec.deviceIdHash : '',
+            displayName: nm,
+            avatarColor: typeof rec.avatarColor === 'string' ? rec.avatarColor.slice(0, 24) : getAvatarColorForPlayer(pid),
+            isPublic: rec.isPublic !== false,
+            totalMocks: Math.max(0, Math.floor(Number(rec.totalMocks) || 0)),
+            totalQuestions: Math.max(0, Math.floor(Number(rec.totalQuestions) || 0)),
+            totalCorrect: Math.max(0, Math.floor(Number(rec.totalCorrect) || 0)),
+            totalWrong: Math.max(0, Math.floor(Number(rec.totalWrong) || 0)),
+            totalScore: Number.isFinite(Number(rec.totalScore)) ? Number(rec.totalScore) : 0,
+            bestScore: Number.isFinite(Number(rec.bestScore)) ? Number(rec.bestScore) : 0,
+            avgAccuracy: Math.max(0, Math.min(100, Math.round(Number(rec.avgAccuracy) || 0))),
+            totalUsageSeconds: Math.max(0, Math.floor(Number(rec.totalUsageSeconds) || 0)),
+            currentStreak: Math.max(0, Math.floor(Number(rec.currentStreak) || 0)),
+            longestStreak: Math.max(0, Math.floor(Number(rec.longestStreak) || 0)),
+            activeDays: Math.max(0, Math.floor(Number(rec.activeDays) || 0)),
+            lastActiveDateIst: typeof rec.lastActiveDateIst === 'string' ? rec.lastActiveDateIst.slice(0, 16) : '',
+            dailyBuckets: rec.dailyBuckets && typeof rec.dailyBuckets === 'object' && !Array.isArray(rec.dailyBuckets) ? rec.dailyBuckets : {},
+            rankScore: Math.max(0, Math.round(Number(rec.rankScore) || 0)),
+            lastActiveAt: typeof rec.lastActiveAt === 'string' ? rec.lastActiveAt : new Date().toISOString(),
+            createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+            updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+          };
+        }
+      }
+      if (!isPhotosAroLinksOnly && Array.isArray(backup.leaderboardAttempts)) {
+        draft.leaderboardAttempts = (backup.leaderboardAttempts as LeaderboardAttemptRecord[])
+          .filter((a) => Boolean(a && typeof a === 'object' && typeof a.id === 'string' && typeof a.playerId === 'string'))
+          .slice(0, 400);
+      }
+      addAuditLog(
+        draft,
+        isPhotosAroLinksOnly ? 'PHOTOS_AROLINKS_RESTORED' : 'BACKUP_RESTORED',
+        req.adminUser?.email || 'admin',
+        'restore',
+        isPhotosAroLinksOnly
+          ? `Restored Photos + AroLinks pack (${restoredMediaCount} images, ${draft.arolinksLinks.length} AroLinks)`
+          : `Restored full portal recovery kit (${restoredMediaCount} images, ${restoredAudioCount} audio, ${restoredAnnouncementsCount} announcements, ${restoredBooksCount} books, ${draft.arolinksLinks.length} AroLinks)`
+      );
     });
+
+    lastKeyFirestoreUpdatedMs = Date.now();
+    lastFirestoreHydrateAt = Date.now();
+    firestoreMissingDocCache.delete('siteSettings/main');
+    firestoreMissingDocCache.delete('keySettings/main');
+    firestoreMissingDocCache.delete('portalBroadcasts/latest');
+    firestoreMissingDocCache.delete('voiceSettings/main');
 
     broadcastVisitorEvent('config_updated', {
       updatedAt: storeState.siteSettings.updatedAt,
@@ -6496,11 +13581,48 @@ export async function createApp() {
       forceGlobalTheme: Boolean(storeState.siteSettings.forceGlobalTheme),
       siteSettings: storeState.siteSettings,
       keySettings: storeState.keySettings,
+      securityShield: getPublicSecurityShieldSummary(),
     });
     broadcastVisitorEvent('books_updated', { restored: true });
     broadcastVisitorEvent('device_updated', { action: 'backup_restored' }, '*');
+    if (storeState.liveBroadcast.message) {
+      broadcastVisitorEvent('admin_broadcast', { ...storeState.liveBroadcast }, storeState.liveBroadcast.targetDeviceId || '*');
+    }
+    if (restoredVoiceSettingsFlag && storeState.voiceSettings) {
+      broadcastVisitorEvent('voice_settings_updated', { voiceSettings: storeState.voiceSettings });
+    }
+    if (restoredAnnouncementsCount > 0) {
+      broadcastVisitorEvent('announcement_updated', { restored: true });
+    }
 
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      scope: isPhotosAroLinksOnly ? 'photos_arolinks' : 'full',
+      restoredCounts: {
+        mediaAssets: restoredMediaCount,
+        audioAssets: restoredAudioCount,
+        announcements: restoredAnnouncementsCount,
+        hasVoiceSettings: restoredVoiceSettingsFlag,
+        hasTrafficStats: restoredTrafficStatsFlag,
+        customBooks: isPhotosAroLinksOnly ? 0 : restoredBooksCount,
+        accessKeys: isPhotosAroLinksOnly ? 0 : Object.keys(storeState.accessKeys).length,
+        activations: isPhotosAroLinksOnly ? 0 : storeState.activations.length,
+        arolinksLinks: storeState.arolinksLinks.length,
+        blockedDevices: isPhotosAroLinksOnly ? 0 : Object.keys(storeState.blockedDevices).length,
+        hasApiUrl: Boolean(storeState.arolinksConfig.apiUrl),
+        hasApiToken: Boolean(storeState.arolinksConfig.apiToken),
+      },
+      siteSettings: storeState.siteSettings,
+      keySettings: storeState.keySettings,
+      arolinksLinks: storeState.arolinksLinks,
+      customBooks: isPhotosAroLinksOnly ? [] : Object.values(storeState.customBooks),
+      blockedDevices: isPhotosAroLinksOnly ? [] : Object.values(storeState.blockedDevices),
+      liveBroadcast: isPhotosAroLinksOnly ? null : storeState.liveBroadcast,
+      announcements: isPhotosAroLinksOnly ? [] : (storeState.announcements || []).map((a) => toAdminAnnouncement(a)),
+      voiceSettings: isPhotosAroLinksOnly ? null : storeState.voiceSettings || defaultVoiceSettings(),
+      mediaAssets: restoredMediaAssets,
+      audioAssets: restoredAudioAssets,
+    });
   });
 
   app.post('/api/admin/arolinks/test-connection', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req, res) => {
@@ -6508,7 +13630,7 @@ export async function createApp() {
     if (!integration.arolinksApiConfigured) {
       res.status(424).json({
         ok: false,
-        error: 'AROLINKS_API_BASE_URL or AROLINKS_API_TOKEN is not configured on the server.',
+        error: 'AroLinks API URL or Token is missing on this server instance. Save them in Admin Panel (or restore from Cloud Vault), and for zero-restart cold starts set AROLINKS_API_BASE_URL and AROLINKS_API_TOKEN in Environment Secrets.',
         integration,
       });
       return;
@@ -6525,8 +13647,156 @@ export async function createApp() {
   });
 
   // -------------------------------------------------------------------------
+  // Cloudflare Full Protection Shield Admin Endpoints
+  // -------------------------------------------------------------------------
+  app.get('/api/admin/shield', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    const bannedIps = getActiveShieldBannedIps();
+    res.json({
+      ok: true,
+      config: storeState.securityShield,
+      env: {
+        cloudflareProxyEnabled: isCloudflareProxyTrusted(),
+        originSecretConfigured: Boolean((process.env.CLOUDFLARE_ORIGIN_SECRET || '').trim()),
+        turnstileSecretConfigured: Boolean((process.env.TURNSTILE_SECRET_KEY || '').trim()),
+      },
+      stats: {
+        ...shieldStats,
+        activeBannedIps: bannedIps.length,
+      },
+      bannedIps,
+      recentEvents: shieldRecentEvents.slice(0, 40),
+    });
+  });
+
+  app.post('/api/admin/shield', adminLimiter, verifyAppCheckMiddleware, requireAdmin, async (req: AuthenticatedAdminRequest, res) => {
+    const b = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const siteKeyRaw = typeof b.turnstileSiteKey === 'string' ? b.turnstileSiteKey.trim().slice(0, 120) : storeState.securityShield.turnstileSiteKey;
+    const cleanSiteKey = /^[a-zA-Z0-9_-]*$/.test(siteKeyRaw) ? siteKeyRaw : storeState.securityShield.turnstileSiteKey;
+
+    await withTransaction((draft) => {
+      draft.securityShield = {
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : draft.securityShield.enabled,
+        wafEnabled: typeof b.wafEnabled === 'boolean' ? b.wafEnabled : draft.securityShield.wafEnabled,
+        badBotBlockEnabled:
+          typeof b.badBotBlockEnabled === 'boolean' ? b.badBotBlockEnabled : draft.securityShield.badBotBlockEnabled,
+        allowSearchBots:
+          typeof b.allowSearchBots === 'boolean' ? b.allowSearchBots : draft.securityShield.allowSearchBots,
+        underAttackMode:
+          typeof b.underAttackMode === 'boolean' ? b.underAttackMode : draft.securityShield.underAttackMode,
+        rateLimitBurstPerMin:
+          typeof b.rateLimitBurstPerMin === 'number' && Number.isFinite(b.rateLimitBurstPerMin)
+            ? Math.max(20, Math.min(2000, Math.floor(b.rateLimitBurstPerMin)))
+            : draft.securityShield.rateLimitBurstPerMin,
+        autoBanMinutes:
+          typeof b.autoBanMinutes === 'number' && Number.isFinite(b.autoBanMinutes)
+            ? Math.max(1, Math.min(1440, Math.floor(b.autoBanMinutes)))
+            : draft.securityShield.autoBanMinutes,
+        turnstileEnabled:
+          typeof b.turnstileEnabled === 'boolean' ? b.turnstileEnabled : draft.securityShield.turnstileEnabled,
+        turnstileSiteKey: cleanSiteKey,
+        originLockEnabled:
+          typeof b.originLockEnabled === 'boolean' ? b.originLockEnabled : draft.securityShield.originLockEnabled,
+        antiProxyEnabled:
+          typeof b.antiProxyEnabled === 'boolean' ? b.antiProxyEnabled : draft.securityShield.antiProxyEnabled,
+        updatedAt: new Date().toISOString(),
+      };
+      addAuditLog(
+        draft,
+        'SHIELD_UPDATED',
+        req.adminUser?.email || 'admin',
+        'security_shield',
+        `Shield=${draft.securityShield.enabled ? 'ON' : 'OFF'}, UnderAttack=${draft.securityShield.underAttackMode ? 'ON' : 'OFF'}, WAF=${draft.securityShield.wafEnabled ? 'ON' : 'OFF'}, Turnstile=${draft.securityShield.turnstileEnabled ? 'ON' : 'OFF'}`
+      );
+    });
+
+    broadcastVisitorEvent('config_updated', {
+      securityShield: getPublicSecurityShieldSummary(),
+    });
+
+    const bannedIps = getActiveShieldBannedIps();
+    res.json({
+      ok: true,
+      config: storeState.securityShield,
+      bannedIps,
+      stats: {
+        ...shieldStats,
+        activeBannedIps: bannedIps.length,
+      },
+    });
+  });
+
+  app.post('/api/admin/shield/unban', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (req, res) => {
+    const clearAll = Boolean(req.body?.clearAll);
+    const ip = typeof req.body?.ip === 'string' ? req.body.ip.trim() : '';
+    if (clearAll) {
+      shieldBannedIps.clear();
+      shieldStrikeBuckets.clear();
+      shieldBurstBuckets.clear();
+    } else if (ip) {
+      shieldBannedIps.delete(ip);
+      shieldStrikeBuckets.delete(ip);
+      shieldBurstBuckets.delete(ip);
+    }
+    const bannedIps = getActiveShieldBannedIps();
+    res.json({ ok: true, bannedIps, activeBannedIps: bannedIps.length });
+  });
+
+  app.post('/api/admin/shield/reset-stats', adminLimiter, verifyAppCheckMiddleware, requireAdmin, (_req, res) => {
+    shieldStats.totalRequestsInspected = 0;
+    shieldStats.totalWafBlocked = 0;
+    shieldStats.totalBotBlocked = 0;
+    shieldStats.totalRateBlocked = 0;
+    shieldStats.totalOriginBlocked = 0;
+    shieldStats.totalProxyBlocked = 0;
+    shieldStats.totalTurnstilePassed = 0;
+    shieldStats.totalTurnstileFailed = 0;
+    shieldRecentEvents.length = 0;
+    res.json({ ok: true });
+  });
+
+  // -------------------------------------------------------------------------
   // Vite / Static Frontend Serving + Safe Error Handling
   // -------------------------------------------------------------------------
+
+  app.get('/robots.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    const blockedBots = [
+      'GPTBot',
+      'CCBot',
+      'Bytespider',
+      'ClaudeBot',
+      'anthropic-ai',
+      'PerplexityBot',
+      'AhrefsBot',
+      'SemrushBot',
+      'MJ12bot',
+      'DotBot',
+      'HTTrack',
+      'Scrapy',
+      'PetalBot',
+      'Amazonbot',
+      'meta-externalagent',
+      'Applebot-Extended',
+      'Diffbot',
+      'omgili',
+      'DataForSeoBot',
+    ];
+    const botRules = blockedBots.map((bot) => `User-agent: ${bot}\nDisallow: /\n`).join('\n');
+    res.send(
+      `User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /uploads/\nDisallow: /admin\nDisallow: /verify\nDisallow: /verify-step\n\n${botRules}`
+    );
+  });
+
+  app.get('/ads.txt', publicApiLimiter, async (_req, res) => {
+    await hydrateStoreFromPublicFirestore(false).catch(() => undefined);
+    const client = sanitizeAdClientId(storeState.siteSettings.adsenseClientId, DEFAULT_AD_CLIENT_ID);
+    const fallbackLine = client ? `google.com, ${client.replace(/^ca-/, '')}, DIRECT, f08c47fec0942fa0` : '';
+    const txt = (storeState.siteSettings.adsTxtContent || fallbackLine).trim();
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(txt ? `${txt}\n` : '');
+  });
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
@@ -6535,24 +13805,36 @@ export async function createApp() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, allowedHosts: true },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
     app.get('*', async (req, res, next) => {
       try {
+        await hydrateStoreFromPublicFirestore(false).catch(() => undefined);
         const indexPath = path.resolve(process.cwd(), 'index.html');
         const rawHtml = fs.readFileSync(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+        const withAds = injectAdSenseIntoHead(transformed, storeState.siteSettings);
+        const finalHtml = injectAntiProxyGuardIntoHtml(withAds, storeState.siteSettings.brandName, Array.from(allowedHostnames));
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
       } catch (err) {
         next(err);
       }
     });
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.use(express.static(distPath, { index: false }));
+    app.get('*', async (_req, res, next) => {
+      try {
+        await hydrateStoreFromPublicFirestore(false).catch(() => undefined);
+        const distIndex = path.join(distPath, 'index.html');
+        const rawHtml = fs.readFileSync(distIndex, 'utf8');
+        const withAds = injectAdSenseIntoHead(rawHtml, storeState.siteSettings);
+        const finalHtml = injectAntiProxyGuardIntoHtml(withAds, storeState.siteSettings.brandName, Array.from(allowedHostnames));
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
+      } catch (err) {
+        next(err);
+      }
     });
   }
 
